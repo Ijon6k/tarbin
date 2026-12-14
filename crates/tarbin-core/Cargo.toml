@@ -1,0 +1,20 @@
+[package]
+name = "tarbin-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+flate2.workspace = true
+xz2.workspace = true
+zstd.workspace = true
+zip.workspace = true
+tar.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true
+dirs.workspace = true

@@ -1,0 +1,97 @@
+use crate::error::Result;
+use std::collections::BTreeMap;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct DesktopEntryConfig {
+    pub name: String,
+    pub exec_path: PathBuf,
+    pub icon_path: Option<PathBuf>,
+    pub category: String,
+    pub launch_args: Vec<String>,
+    pub env_vars: BTreeMap<String, String>,
+    pub comment: Option<String>,
+    pub startup_wm_class: Option<String>,
+    pub terminal: bool,
+}
+
+fn format_exec_line(config: &DesktopEntryConfig) -> String {
+    let mut parts = Vec::new();
+    if !config.env_vars.is_empty() {
+        parts.push("env".to_string());
+        for (k, v) in &config.env_vars {
+            parts.push(format!("{}={}", k, v));
+        }
+    }
+    parts.push(format!("\"{}\"", config.exec_path.display()));
+    for arg in &config.launch_args {
+        parts.push(arg.clone());
+    }
+    parts.join(" ")
+}
+
+pub fn generate_desktop_file(
+    config: &DesktopEntryConfig,
+    applications_dir: &Path,
+    app_id: &str,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(applications_dir)?;
+    let file_path = applications_dir.join(format!("tarbin-{}.desktop", app_id));
+
+    let exec_line = format_exec_line(config);
+    let icon_line = config
+        .icon_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "application-x-executable".to_string());
+    let comment = config
+        .comment
+        .as_deref()
+        .unwrap_or("Installed via Tarbin");
+
+    let wm_class_line = config
+        .startup_wm_class
+        .as_deref()
+        .map(|wm| format!("StartupWMClass={}\n", wm))
+        .unwrap_or_default();
+
+    let content = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={name}\n\
+         Comment={comment}\n\
+         Exec={exec}\n\
+         Icon={icon}\n\
+         Categories={category};\n\
+         Terminal={terminal}\n\
+         {wm_class}",
+        name = config.name,
+        comment = comment,
+        exec = exec_line,
+        icon = icon_line,
+        category = config.category,
+        terminal = if config.terminal { "true" } else { "false" },
+        wm_class = wm_class_line,
+    );
+
+    std::fs::write(&file_path, content)?;
+    Ok(file_path)
+}
+
+pub fn create_symlink(target: &Path, bin_dir: &Path, link_name: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(bin_dir)?;
+    let link_path = bin_dir.join(link_name);
+    if link_path.exists() || link_path.is_symlink() {
+        std::fs::remove_file(&link_path)?;
+    }
+    symlink(target, &link_path)?;
+    Ok(link_path)
+}
+
+pub fn remove_file_if_exists(path: &Path) -> Result<()> {
+    if path.exists() || path.is_symlink() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}

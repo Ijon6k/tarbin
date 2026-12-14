@@ -1,0 +1,17 @@
+[package]
+name = "tarbin-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "tarbin-gui"
+path = "src/main.rs"
+
+[dependencies]
+tarbin-core = { path = "../tarbin-core" }
+gpui.workspace = true
+gpui_platform.workspace = true
+rfd.workspace = true
+chrono.workspace = true

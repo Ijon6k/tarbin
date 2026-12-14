@@ -1,0 +1,13 @@
+services:
+  builder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    volumes:
+      - .:/app:Z
+      - cargo-cache:/usr/local/cargo/registry:Z
+    environment:
+      - CARGO_TERM_COLOR=always
+
+volumes:
+  cargo-cache:
