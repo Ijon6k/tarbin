@@ -41,7 +41,14 @@ impl ArchiveFormat {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ExecutableKind {
+    #[default]
+    Elf,
+    Script,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchiveEntry {
     pub path: PathBuf,
     pub size: u64,
@@ -49,6 +56,10 @@ pub struct ArchiveEntry {
     pub is_symlink: bool,
     #[serde(default)]
     pub is_executable: bool,
+    #[serde(default)]
+    pub exec_kind: Option<ExecutableKind>,
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +106,57 @@ pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<()> {
     Ok(())
 }
 
+fn first_normal_component(path: &Path) -> Option<String> {
+    for comp in path.components() {
+        if let Component::Normal(c) = comp {
+            return Some(c.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub fn inspect_executable_header(header: &[u8]) -> Option<(ExecutableKind, Option<String>)> {
+    if header.len() >= 4 && header[0..4] == [0x7F, b'E', b'L', b'F'] {
+        let arch = if header.len() >= 20 {
+            let is_little_endian = header[5] == 1;
+            let e_machine = if is_little_endian {
+                u16::from_le_bytes([header[18], header[19]])
+            } else {
+                u16::from_be_bytes([header[18], header[19]])
+            };
+            let arch_str = match e_machine {
+                0x3E => "x86_64",
+                0xB7 => "aarch64",
+                0x03 => "x86",
+                0x28 => "arm",
+                0xF3 => "riscv64",
+                _ => "unknown",
+            };
+            Some(arch_str.to_string())
+        } else {
+            None
+        };
+        return Some((ExecutableKind::Elf, arch));
+    }
+    if header.len() >= 2 && header[0..2] == *b"#!" {
+        return Some((ExecutableKind::Script, None));
+    }
+    None
+}
+
+fn read_header_from_reader<R: Read>(reader: &mut R) -> Vec<u8> {
+    let mut buf = [0u8; 20];
+    let mut read_total = 0;
+    while read_total < buf.len() {
+        match reader.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(_) => break,
+        }
+    }
+    buf[..read_total].to_vec()
+}
+
 pub fn preview_archive(path: &Path) -> Result<ArchivePreview> {
     let format = ArchiveFormat::from_path(path)?;
     if format == ArchiveFormat::Zip {
@@ -110,22 +172,34 @@ pub fn preview_archive(path: &Path) -> Result<ArchivePreview> {
     let mut top_components = BTreeSet::new();
 
     for entry_res in archive.entries()? {
-        let entry = entry_res?;
+        let mut entry = entry_res?;
         let rel_path = entry.path()?.into_owned();
         let size = entry.header().size()?;
         let entry_type = entry.header().entry_type();
         let is_dir = entry_type.is_dir();
         let is_symlink = entry_type.is_symlink();
-        let is_executable = !is_dir
+        let has_exec_mode = !is_dir
             && !is_symlink
+            && !entry_type.is_hard_link()
             && entry
                 .header()
                 .mode()
                 .map(|m| m & 0o111 != 0)
                 .unwrap_or(false);
 
-        if let Some(Component::Normal(first)) = rel_path.components().next() {
-            top_components.insert(first.to_string_lossy().into_owned());
+        let (is_executable, exec_kind, arch) = if has_exec_mode && size >= 2 {
+            let hdr = read_header_from_reader(&mut entry);
+            if let Some((kind, arch)) = inspect_executable_header(&hdr) {
+                (true, Some(kind), arch)
+            } else {
+                (false, None, None)
+            }
+        } else {
+            (false, None, None)
+        };
+
+        if let Some(first) = first_normal_component(&rel_path) {
+            top_components.insert(first);
         }
 
         if !is_dir {
@@ -139,6 +213,8 @@ pub fn preview_archive(path: &Path) -> Result<ArchivePreview> {
             is_dir,
             is_symlink,
             is_executable,
+            exec_kind,
+            arch,
         });
     }
 
@@ -167,20 +243,31 @@ fn preview_zip(path: &Path) -> Result<ArchivePreview> {
     let mut top_components = BTreeSet::new();
 
     for i in 0..zip.len() {
-        let entry = zip.by_index(i)?;
+        let mut entry = zip.by_index(i)?;
         let rel_path = PathBuf::from(entry.name());
         let size = entry.size();
         let is_dir = entry.is_dir();
         let is_symlink = entry.is_symlink();
-        let is_executable = !is_dir
+        let has_exec_mode = !is_dir
             && !is_symlink
             && entry
                 .unix_mode()
                 .map(|m| m & 0o111 != 0)
                 .unwrap_or(false);
 
-        if let Some(Component::Normal(first)) = rel_path.components().next() {
-            top_components.insert(first.to_string_lossy().into_owned());
+        let (is_executable, exec_kind, arch) = if has_exec_mode && size >= 2 {
+            let hdr = read_header_from_reader(&mut entry);
+            if let Some((kind, arch)) = inspect_executable_header(&hdr) {
+                (true, Some(kind), arch)
+            } else {
+                (false, None, None)
+            }
+        } else {
+            (false, None, None)
+        };
+
+        if let Some(first) = first_normal_component(&rel_path) {
+            top_components.insert(first);
         }
 
         if !is_dir {
@@ -194,6 +281,8 @@ fn preview_zip(path: &Path) -> Result<ArchivePreview> {
             is_dir,
             is_symlink,
             is_executable,
+            exec_kind,
+            arch,
         });
     }
 
@@ -234,15 +323,46 @@ pub fn extract_archive(path: &Path, dest: &Path, strip_root: bool) -> Result<u64
         None
     };
 
-    if dest.exists() {
-        std::fs::remove_dir_all(dest)?;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let staging_name = format!(
+        ".tarbin-staging-{}-{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("app"),
+        std::process::id()
+    );
+    let staging = parent.join(staging_name);
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    std::fs::create_dir_all(dest)?;
+    std::fs::create_dir_all(&staging)?;
 
-    if format == ArchiveFormat::Zip {
-        return extract_zip(path, dest, root_prefix.as_deref());
+    let extract_res = if format == ArchiveFormat::Zip {
+        extract_zip(path, &staging, root_prefix.as_deref())
+    } else {
+        extract_tar(path, format, &staging, root_prefix.as_deref())
+    };
+
+    match extract_res {
+        Ok(total_bytes) => {
+            if dest.exists() {
+                std::fs::remove_dir_all(dest)?;
+            }
+            std::fs::rename(&staging, dest)?;
+            Ok(total_bytes)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(e)
+        }
     }
+}
 
+fn extract_tar(
+    path: &Path,
+    format: ArchiveFormat,
+    dest: &Path,
+    root_prefix: Option<&str>,
+) -> Result<u64> {
     let reader = open_tar_reader(path, format)?;
     let mut archive = Archive::new(reader);
     let mut total_bytes = 0u64;
@@ -252,7 +372,7 @@ pub fn extract_archive(path: &Path, dest: &Path, strip_root: bool) -> Result<u64
         let raw_path = entry.path()?.into_owned();
         let clean_rel = sanitize_rel_path(&raw_path)?;
 
-        let target_rel = if let Some(ref prefix) = root_prefix {
+        let target_rel = if let Some(prefix) = root_prefix {
             match clean_rel.strip_prefix(prefix) {
                 Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
                 Ok(_) => continue,
@@ -271,12 +391,46 @@ pub fn extract_archive(path: &Path, dest: &Path, strip_root: bool) -> Result<u64
             std::fs::create_dir_all(parent)?;
         }
 
+        let entry_type = entry.header().entry_type();
         let size = entry.header().size()?;
-        if !entry.header().entry_type().is_dir() {
+        if !entry_type.is_dir() {
             total_bytes = total_bytes.saturating_add(size);
         }
 
+        if entry_type.is_hard_link() {
+            if let Ok(Some(link_target)) = entry.link_name() {
+                let clean_link = sanitize_rel_path(&link_target)?;
+                let stripped_link = if let Some(prefix) = root_prefix {
+                    clean_link
+                        .strip_prefix(prefix)
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or(clean_link)
+                } else {
+                    clean_link
+                };
+                let abs_link = dest.join(stripped_link);
+                if abs_link.exists() {
+                    let _ = std::fs::remove_file(&target_path);
+                    std::fs::hard_link(&abs_link, &target_path)?;
+                    continue;
+                }
+            }
+        }
+
         entry.unpack(&target_path)?;
+
+        // Ensure extracted directories remain writable/traversable for the user
+        if entry_type.is_dir() {
+            if let Ok(meta) = std::fs::metadata(&target_path) {
+                let mode = meta.permissions().mode();
+                if mode & 0o700 != 0o700 {
+                    let _ = std::fs::set_permissions(
+                        &target_path,
+                        std::fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+            }
+        }
     }
 
     Ok(total_bytes)

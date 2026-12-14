@@ -8,11 +8,12 @@ pub mod registry;
 
 pub use archive::{
     compute_sha256, extract_archive, extract_single_entry, preview_archive, verify_sha256,
-    ArchiveEntry, ArchiveFormat, ArchivePreview,
+    ArchiveEntry, ArchiveFormat, ArchivePreview, ExecutableKind,
 };
 pub use desktop::{create_symlink, generate_desktop_file, DesktopEntryConfig};
 pub use detector::{
-    detect_filename_arch_mismatch, host_arch, rank_detection, scan_directory, DetectionResult,
+    collect_binary_candidates_from_preview, detect_filename_arch_mismatch, has_source_build_files,
+    host_arch, rank_detection, scan_directory, DetectionResult,
 };
 pub use error::{Result, TarbinError};
 pub use manager::{AppSettingsUpdate, InstallOptions, TarbinManager};

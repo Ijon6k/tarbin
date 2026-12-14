@@ -8,8 +8,9 @@ use gpui::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tarbin_core::{
-    detect_filename_arch_mismatch, extract_single_entry, AppRecord, AppSettingsUpdate, AppType,
-    ArchivePreview, HistoryAction, InstallOptions, TarbinManager,
+    collect_binary_candidates_from_preview, detect_filename_arch_mismatch, extract_single_entry,
+    has_source_build_files, AppRecord, AppSettingsUpdate, AppType, ArchivePreview, HistoryAction,
+    InstallOptions, TarbinManager,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,18 +30,6 @@ const CATEGORIES: &[&str] = &[
     "System",
     "AudioVideo",
     "Game",
-];
-
-const SOURCE_INDICATORS: &[&str] = &[
-    "Cargo.toml",
-    "Makefile",
-    "GNUmakefile",
-    "CMakeLists.txt",
-    "meson.build",
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "go.mod",
 ];
 
 struct StagedArchive {
@@ -137,16 +126,11 @@ impl TarbinApp {
             let (derived_name, derived_ver) = parse_name_and_version(&filename);
             let app_name = updating_app.clone().unwrap_or(derived_name);
             let cmd_name = sanitize_cmd(&app_name);
-            let has_source_warning = preview.entries.iter().any(|e| {
-                e.path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| SOURCE_INDICATORS.contains(&n))
-                    .unwrap_or(false)
-            });
+            let has_source_warning = has_source_build_files(&preview);
             let arch_mismatch = detect_filename_arch_mismatch(&filename);
             let preview_icon_path = extract_preview_icon(&path, &preview, &cmd_name);
-            let binary_candidates = collect_binary_candidates(&preview, &cmd_name);
+            let mut binary_candidates = collect_binary_candidates_from_preview(&preview, &cmd_name);
+            binary_candidates.truncate(6);
             Ok::<_, String>((
                 path,
                 filename,
@@ -2516,72 +2500,6 @@ fn parse_name_and_version(filename: &str) -> (String, String) {
         }
     }
     (base.to_string(), "1.0.0".to_string())
-}
-
-fn collect_binary_candidates(preview: &ArchivePreview, app_hint: &str) -> Vec<PathBuf> {
-    let hint = app_hint.to_lowercase();
-    let mut cands: Vec<PathBuf> = preview
-        .entries
-        .iter()
-        .filter(|e| e.is_executable && !e.is_dir && !e.is_symlink)
-        .filter_map(|e| {
-            let rel = if let Some(ref prefix) = preview.root_prefix {
-                e.path.strip_prefix(prefix).ok()?.to_path_buf()
-            } else {
-                e.path.clone()
-            };
-            if rel.as_os_str().is_empty() {
-                return None;
-            }
-            let full = rel.to_string_lossy().to_lowercase();
-            // Skip shared libraries, scripts, or deeply nested resources
-            if full.ends_with(".so")
-                || full.contains(".so.")
-                || full.ends_with(".sh")
-                || full.ends_with(".py")
-                || full.contains("resources/")
-                || full.contains("node_modules/")
-                || full.contains("extensions/")
-            {
-                return None;
-            }
-            Some(rel)
-        })
-        .collect();
-
-    cands.sort_by(|a, b| {
-        let score = |p: &PathBuf| -> i32 {
-            let mut s = 0;
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_lowercase();
-            if name == hint {
-                s += 120;
-            } else if !hint.is_empty() && name.starts_with(&hint) {
-                s += 60;
-            }
-            let depth = p.components().count();
-            if depth == 1 {
-                s += 60;
-            } else if depth == 2 && p.starts_with("bin") {
-                s += 55;
-            } else {
-                s -= (depth as i32) * 15;
-            }
-            if matches!(
-                name.as_str(),
-                "bun" | "node" | "rg" | "chrome-sandbox" | "chrome_crashpad_handler"
-            ) {
-                s -= 80;
-            }
-            s
-        };
-        score(b).cmp(&score(a)).then_with(|| a.cmp(b))
-    });
-    cands.truncate(6);
-    cands
 }
 
 fn extract_preview_icon(

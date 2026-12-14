@@ -16,17 +16,32 @@ pub struct DesktopEntryConfig {
     pub terminal: bool,
 }
 
+fn quote_desktop_arg(s: &str) -> String {
+    if s.contains(' ') || s.contains('\t') {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
 fn format_exec_line(config: &DesktopEntryConfig) -> String {
     let mut parts = Vec::new();
     if !config.env_vars.is_empty() {
         parts.push("env".to_string());
         for (k, v) in &config.env_vars {
-            parts.push(format!("{}={}", k, v));
+            parts.push(quote_desktop_arg(&format!("{}={}", k, v)));
         }
     }
     parts.push(format!("\"{}\"", config.exec_path.display()));
+    let mut has_field_code = false;
     for arg in &config.launch_args {
-        parts.push(arg.clone());
+        if matches!(arg.as_str(), "%u" | "%U" | "%f" | "%F") {
+            has_field_code = true;
+        }
+        parts.push(quote_desktop_arg(arg));
+    }
+    if !has_field_code {
+        parts.push("%U".to_string());
     }
     parts.join(" ")
 }

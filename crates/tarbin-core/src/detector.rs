@@ -1,12 +1,11 @@
+use crate::archive::{inspect_executable_header, ArchivePreview, ExecutableKind};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-
-const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+use std::path::{Component, Path, PathBuf};
 
 const SOURCE_FILES: &[&str] = &[
     "Cargo.toml",
@@ -66,6 +65,8 @@ pub struct BundledDesktopMeta {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DetectionResult {
     pub executables: Vec<PathBuf>,
+    #[serde(default)]
+    pub executable_kinds: BTreeMap<PathBuf, ExecutableKind>,
     pub executable_arches: BTreeMap<PathBuf, String>,
     pub icons: Vec<PathBuf>,
     pub desktop_meta: Option<BundledDesktopMeta>,
@@ -99,29 +100,11 @@ pub fn detect_filename_arch_mismatch(filename: &str) -> Option<(String, String)>
     None
 }
 
-fn read_elf_arch(path: &Path) -> Option<String> {
+fn inspect_file_executable(path: &Path) -> Option<(ExecutableKind, Option<String>)> {
     let mut file = File::open(path).ok()?;
     let mut header = [0u8; 20];
-    file.read_exact(&mut header).ok()?;
-    if header[0..4] != ELF_MAGIC {
-        return None;
-    }
-    let is_little_endian = header[5] == 1;
-    let e_machine = if is_little_endian {
-        u16::from_le_bytes([header[18], header[19]])
-    } else {
-        u16::from_be_bytes([header[18], header[19]])
-    };
-
-    let arch = match e_machine {
-        0x3E => "x86_64",
-        0xB7 => "aarch64",
-        0x03 => "x86",
-        0x28 => "arm",
-        0xF3 => "riscv64",
-        _ => "unknown",
-    };
-    Some(arch.to_string())
+    let n = file.read(&mut header).ok()?;
+    inspect_executable_header(&header[..n])
 }
 
 fn is_executable_permission(path: &Path) -> bool {
@@ -162,16 +145,20 @@ fn walk_dir_recursive(root: &Path, current: &Path, result: &mut DetectionResult)
             .and_then(|n| n.to_str())
             .unwrap_or_default();
 
-        if SOURCE_FILES.contains(&file_name)
+        if rel.components().count() == 1
+            && SOURCE_FILES.contains(&file_name)
             && !result.source_indicators.contains(&file_name.to_string())
         {
             result.source_indicators.push(file_name.to_string());
         }
 
         if is_executable_permission(&path) {
-            if let Some(arch) = read_elf_arch(&path) {
+            if let Some((kind, arch)) = inspect_file_executable(&path) {
                 result.executables.push(rel.clone());
-                result.executable_arches.insert(rel.clone(), arch);
+                result.executable_kinds.insert(rel.clone(), kind);
+                if let Some(a) = arch {
+                    result.executable_arches.insert(rel.clone(), a);
+                }
             }
         }
 
@@ -227,7 +214,12 @@ fn parse_desktop_file(path: &Path) -> Option<BundledDesktopMeta> {
     }
 }
 
-fn score_executable(rel: &Path, app_name_lower: &str, arch: Option<&str>) -> i32 {
+fn score_executable(
+    rel: &Path,
+    app_name_lower: &str,
+    kind: Option<ExecutableKind>,
+    arch: Option<&str>,
+) -> i32 {
     let mut score = 0i32;
     let depth = rel.components().count();
     let file_name = rel
@@ -235,6 +227,13 @@ fn score_executable(rel: &Path, app_name_lower: &str, arch: Option<&str>) -> i32
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_lowercase();
+
+    // Prefer native ELF binaries over wrapper scripts when both exist
+    match kind {
+        Some(ExecutableKind::Elf) => score += 50,
+        Some(ExecutableKind::Script) => score += 0,
+        None => {}
+    }
 
     // Prefer exact or prefix match with app name
     if !app_name_lower.is_empty() {
@@ -328,18 +327,102 @@ fn score_icon(rel: &Path, app_name_lower: &str) -> i32 {
     score
 }
 
-pub fn rank_detection(result: &mut DetectionResult, app_name: &str) {
-    let app_lower = app_name
+fn normalize_hint(app_name: &str) -> String {
+    app_name
         .trim()
         .to_lowercase()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect::<String>();
+        .collect::<String>()
+}
 
+fn strip_entry_rel(path: &Path, root_prefix: Option<&str>) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        if let Component::Normal(p) = comp {
+            clean.push(p);
+        }
+    }
+    if let Some(prefix) = root_prefix {
+        match clean.strip_prefix(prefix) {
+            Ok(stripped) if !stripped.as_os_str().is_empty() => Some(stripped.to_path_buf()),
+            Ok(_) => None,
+            Err(_) => Some(clean),
+        }
+    } else if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+pub fn collect_binary_candidates_from_preview(
+    preview: &ArchivePreview,
+    app_hint: &str,
+) -> Vec<PathBuf> {
+    let app_lower = normalize_hint(app_hint);
+    let mut cands: Vec<(PathBuf, Option<ExecutableKind>, Option<String>)> = preview
+        .entries
+        .iter()
+        .filter(|e| e.is_executable && !e.is_dir && !e.is_symlink)
+        .filter_map(|e| {
+            let rel = strip_entry_rel(&e.path, preview.root_prefix.as_deref())?;
+            let in_penalized_dir = rel.components().any(|c| {
+                let s = c.as_os_str().to_string_lossy().to_lowercase();
+                PENALIZED_DIRS.contains(&s.as_str())
+            });
+            if in_penalized_dir {
+                return None;
+            }
+            Some((rel, e.exec_kind, e.arch.clone()))
+        })
+        .collect();
+
+    cands.sort_by(|(a, ka, aa), (b, kb, ab)| {
+        let sa = score_executable(a, &app_lower, *ka, aa.as_deref());
+        let sb = score_executable(b, &app_lower, *kb, ab.as_deref());
+        sb.cmp(&sa).then_with(|| a.cmp(b))
+    });
+
+    cands.into_iter().map(|(p, _, _)| p).collect()
+}
+
+pub fn has_source_build_files(preview: &ArchivePreview) -> bool {
+    preview.entries.iter().any(|e| {
+        if e.is_dir || e.is_symlink {
+            return false;
+        }
+        let Some(rel) = strip_entry_rel(&e.path, preview.root_prefix.as_deref()) else {
+            return false;
+        };
+        if rel.components().count() != 1 {
+            return false;
+        }
+        rel.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| SOURCE_FILES.contains(&n))
+            .unwrap_or(false)
+    })
+}
+
+pub fn rank_detection(result: &mut DetectionResult, app_name: &str) {
+    let app_lower = normalize_hint(app_name);
+
+    let kinds = result.executable_kinds.clone();
     let arches = result.executable_arches.clone();
     result.executables.sort_by(|a, b| {
-        let sa = score_executable(a, &app_lower, arches.get(a).map(|s| s.as_str()));
-        let sb = score_executable(b, &app_lower, arches.get(b).map(|s| s.as_str()));
+        let sa = score_executable(
+            a,
+            &app_lower,
+            kinds.get(a).copied(),
+            arches.get(a).map(|s| s.as_str()),
+        );
+        let sb = score_executable(
+            b,
+            &app_lower,
+            kinds.get(b).copied(),
+            arches.get(b).map(|s| s.as_str()),
+        );
         sb.cmp(&sa).then_with(|| a.cmp(b))
     });
 

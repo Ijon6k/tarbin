@@ -130,84 +130,100 @@ impl TarbinManager {
         let install_dir = self.paths.apps_dir.join(&app_name);
         let size_bytes = extract_archive(&opts.archive_path, &install_dir, true)?;
 
-        let mut detection = scan_directory(&install_dir)?;
-        rank_detection(&mut detection, &command_name);
-        let binary_rel_path = select_binary(&detection, opts.binary_rel_path.as_ref())?;
-        let exec_abs_path = install_dir.join(&binary_rel_path);
+        let finalize = (|| -> Result<AppRecord> {
+            let mut detection = scan_directory(&install_dir)?;
+            rank_detection(&mut detection, &command_name);
+            let binary_rel_path = select_binary(&detection, opts.binary_rel_path.as_ref())?;
+            let exec_abs_path = install_dir.join(&binary_rel_path);
 
-        let symlink_path = create_symlink(&exec_abs_path, &self.paths.bin_dir, &command_name)?;
+            let symlink_path = create_symlink(&exec_abs_path, &self.paths.bin_dir, &command_name)?;
 
-        let icon_path = opts.custom_icon.clone().or_else(|| {
-            detection
-                .icons
-                .first()
-                .map(|rel| install_dir.join(rel))
-        });
+            let icon_path = opts.custom_icon.clone().or_else(|| {
+                detection
+                    .icons
+                    .first()
+                    .map(|rel| install_dir.join(rel))
+            });
 
-        let bundled = detection.desktop_meta.as_ref();
-        let category = opts
-            .category
-            .clone()
-            .or_else(|| bundled.and_then(|b| b.categories.clone()))
-            .unwrap_or_else(|| "Utility".to_string());
-        let comment = bundled.and_then(|b| b.comment.clone());
-        let startup_wm_class = bundled
-            .and_then(|b| b.startup_wm_class.clone())
-            .or_else(|| Some(command_name.clone()));
-        let app_type = if opts.cli_only { AppType::Cli } else { AppType::Gui };
+            let bundled = detection.desktop_meta.as_ref();
+            let category = opts
+                .category
+                .clone()
+                .or_else(|| bundled.and_then(|b| b.categories.clone()))
+                .unwrap_or_else(|| "Utility".to_string());
+            let comment = bundled.and_then(|b| b.comment.clone());
+            let startup_wm_class = bundled
+                .and_then(|b| b.startup_wm_class.clone())
+                .or_else(|| Some(command_name.clone()));
+            let app_type = if opts.cli_only { AppType::Cli } else { AppType::Gui };
 
-        let desktop_file_path = if !opts.cli_only {
-            let desktop_cfg = DesktopEntryConfig {
-                name: app_name.clone(),
-                exec_path: exec_abs_path,
-                icon_path: icon_path.clone(),
-                category: category.clone(),
-                launch_args: opts.launch_args.clone(),
-                env_vars: opts.env_vars.clone(),
-                comment,
-                startup_wm_class,
-                terminal: false,
+            let desktop_file_path = if !opts.cli_only {
+                let desktop_cfg = DesktopEntryConfig {
+                    name: app_name.clone(),
+                    exec_path: exec_abs_path,
+                    icon_path: icon_path.clone(),
+                    category: category.clone(),
+                    launch_args: opts.launch_args.clone(),
+                    env_vars: opts.env_vars.clone(),
+                    comment,
+                    startup_wm_class,
+                    terminal: false,
+                };
+                match generate_desktop_file(
+                    &desktop_cfg,
+                    &self.paths.applications_dir,
+                    &command_name,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        let _ = remove_file_if_exists(&symlink_path);
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
             };
-            Some(generate_desktop_file(
-                &desktop_cfg,
-                &self.paths.applications_dir,
-                &command_name,
-            )?)
-        } else {
-            None
-        };
 
-        let now = Utc::now();
-        let version = opts.version.unwrap_or_else(|| "latest".to_string());
+            let now = Utc::now();
+            let version = opts.version.unwrap_or_else(|| "latest".to_string());
 
-        let record = AppRecord {
-            name: app_name.clone(),
-            command_name,
-            version: version.clone(),
-            app_type,
-            install_dir,
-            binary_rel_path,
-            symlink_path: Some(symlink_path),
-            desktop_file_path,
-            icon_path,
-            category,
-            launch_args: opts.launch_args,
-            env_vars: opts.env_vars,
-            size_bytes,
-            sha256: actual_sha256,
-            installed_at: now,
-            updated_at: now,
-            has_backup: false,
-            backup_version: None,
-            backup_size_bytes: 0,
-        };
+            let record = AppRecord {
+                name: app_name.clone(),
+                command_name,
+                version: version.clone(),
+                app_type,
+                install_dir: install_dir.clone(),
+                binary_rel_path,
+                symlink_path: Some(symlink_path),
+                desktop_file_path,
+                icon_path,
+                category,
+                launch_args: opts.launch_args,
+                env_vars: opts.env_vars,
+                size_bytes,
+                sha256: actual_sha256,
+                installed_at: now,
+                updated_at: now,
+                has_backup: false,
+                backup_version: None,
+                backup_size_bytes: 0,
+            };
 
-        self.registry.apps.insert(app_name.clone(), record.clone());
-        self.registry
-            .record_history(HistoryAction::Install, &app_name, &version, None);
-        self.registry.save(&self.paths.registry_file)?;
+            self.registry.apps.insert(app_name.clone(), record.clone());
+            self.registry
+                .record_history(HistoryAction::Install, &app_name, &version, None);
+            self.registry.save(&self.paths.registry_file)?;
 
-        Ok(record)
+            Ok(record)
+        })();
+
+        match finalize {
+            Ok(rec) => Ok(rec),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&install_dir);
+                Err(e)
+            }
+        }
     }
 
     pub fn update(&mut self, app_name: &str, opts: InstallOptions) -> Result<AppRecord> {
@@ -227,106 +243,122 @@ impl TarbinManager {
         if backup_dir.exists() {
             std::fs::remove_dir_all(&backup_dir)?;
         }
-        if existing.install_dir.exists() {
+        let had_existing_dir = existing.install_dir.exists();
+        if had_existing_dir {
             std::fs::rename(&existing.install_dir, &backup_dir)?;
         }
 
-        let size_bytes = extract_archive(&opts.archive_path, &existing.install_dir, true)?;
-        let mut detection = scan_directory(&existing.install_dir)?;
-        rank_detection(&mut detection, app_name);
-        let binary_rel_path = select_binary(
-            &detection,
-            opts.binary_rel_path.as_ref().or(Some(&existing.binary_rel_path)),
-        )?;
-        let exec_abs_path = existing.install_dir.join(&binary_rel_path);
+        let update_res = (|| -> Result<AppRecord> {
+            let size_bytes = extract_archive(&opts.archive_path, &existing.install_dir, true)?;
+            let mut detection = scan_directory(&existing.install_dir)?;
+            rank_detection(&mut detection, app_name);
+            let binary_rel_path = select_binary(
+                &detection,
+                opts.binary_rel_path.as_ref().or(Some(&existing.binary_rel_path)),
+            )?;
+            let exec_abs_path = existing.install_dir.join(&binary_rel_path);
 
-        let cmd_name = if existing.command_name.is_empty() {
-            sanitize_command_name(app_name)
-        } else {
-            existing.command_name.clone()
-        };
-
-        let symlink_path = create_symlink(&exec_abs_path, &self.paths.bin_dir, &cmd_name)?;
-
-        let icon_path = opts.custom_icon.clone().or(existing.icon_path.clone()).or_else(|| {
-            detection
-                .icons
-                .first()
-                .map(|rel| existing.install_dir.join(rel))
-        });
-
-        let category = opts.category.unwrap_or(existing.category);
-        let launch_args = if opts.launch_args.is_empty() {
-            existing.launch_args
-        } else {
-            opts.launch_args
-        };
-        let env_vars = if opts.env_vars.is_empty() {
-            existing.env_vars
-        } else {
-            opts.env_vars
-        };
-
-        let bundled = detection.desktop_meta.as_ref();
-        let comment = bundled.and_then(|b| b.comment.clone());
-        let startup_wm_class = bundled
-            .and_then(|b| b.startup_wm_class.clone())
-            .or_else(|| Some(cmd_name.clone()));
-
-        let desktop_file_path = if existing.app_type == AppType::Gui {
-            let desktop_cfg = DesktopEntryConfig {
-                name: app_name.to_string(),
-                exec_path: exec_abs_path,
-                icon_path: icon_path.clone(),
-                category: category.clone(),
-                launch_args: launch_args.clone(),
-                env_vars: env_vars.clone(),
-                comment,
-                startup_wm_class,
-                terminal: false,
+            let cmd_name = if existing.command_name.is_empty() {
+                sanitize_command_name(app_name)
+            } else {
+                existing.command_name.clone()
             };
-            Some(generate_desktop_file(
-                &desktop_cfg,
-                &self.paths.applications_dir,
-                &cmd_name,
-            )?)
-        } else {
-            None
-        };
 
-        let new_version = opts.version.unwrap_or_else(|| "latest".to_string());
-        let record = AppRecord {
-            name: app_name.to_string(),
-            command_name: cmd_name,
-            version: new_version.clone(),
-            app_type: existing.app_type,
-            install_dir: existing.install_dir,
-            binary_rel_path,
-            symlink_path: Some(symlink_path),
-            desktop_file_path,
-            icon_path,
-            category,
-            launch_args,
-            env_vars,
-            size_bytes,
-            sha256: actual_sha256,
-            installed_at: existing.installed_at,
-            updated_at: Utc::now(),
-            has_backup: true,
-            backup_version: Some(existing.version.clone()),
-            backup_size_bytes: existing.size_bytes,
-        };
+            let symlink_path = create_symlink(&exec_abs_path, &self.paths.bin_dir, &cmd_name)?;
 
-        self.registry.apps.insert(app_name.to_string(), record.clone());
-        self.registry.record_history(
-            HistoryAction::Update,
-            app_name,
-            &new_version,
-            Some(format!("Previous version: {}", existing.version)),
-        );
-        self.registry.save(&self.paths.registry_file)?;
+            let icon_path = opts.custom_icon.clone().or(existing.icon_path.clone()).or_else(|| {
+                detection
+                    .icons
+                    .first()
+                    .map(|rel| existing.install_dir.join(rel))
+            });
 
-        Ok(record)
+            let category = opts.category.unwrap_or(existing.category);
+            let launch_args = if opts.launch_args.is_empty() {
+                existing.launch_args
+            } else {
+                opts.launch_args
+            };
+            let env_vars = if opts.env_vars.is_empty() {
+                existing.env_vars
+            } else {
+                opts.env_vars
+            };
+
+            let bundled = detection.desktop_meta.as_ref();
+            let comment = bundled.and_then(|b| b.comment.clone());
+            let startup_wm_class = bundled
+                .and_then(|b| b.startup_wm_class.clone())
+                .or_else(|| Some(cmd_name.clone()));
+
+            let desktop_file_path = if existing.app_type == AppType::Gui {
+                let desktop_cfg = DesktopEntryConfig {
+                    name: app_name.to_string(),
+                    exec_path: exec_abs_path,
+                    icon_path: icon_path.clone(),
+                    category: category.clone(),
+                    launch_args: launch_args.clone(),
+                    env_vars: env_vars.clone(),
+                    comment,
+                    startup_wm_class,
+                    terminal: false,
+                };
+                Some(generate_desktop_file(
+                    &desktop_cfg,
+                    &self.paths.applications_dir,
+                    &cmd_name,
+                )?)
+            } else {
+                None
+            };
+
+            let new_version = opts.version.unwrap_or_else(|| "latest".to_string());
+            let record = AppRecord {
+                name: app_name.to_string(),
+                command_name: cmd_name,
+                version: new_version.clone(),
+                app_type: existing.app_type,
+                install_dir: existing.install_dir.clone(),
+                binary_rel_path,
+                symlink_path: Some(symlink_path),
+                desktop_file_path,
+                icon_path,
+                category,
+                launch_args,
+                env_vars,
+                size_bytes,
+                sha256: actual_sha256,
+                installed_at: existing.installed_at,
+                updated_at: Utc::now(),
+                has_backup: true,
+                backup_version: Some(existing.version.clone()),
+                backup_size_bytes: existing.size_bytes,
+            };
+
+            self.registry.apps.insert(app_name.to_string(), record.clone());
+            self.registry.record_history(
+                HistoryAction::Update,
+                app_name,
+                &new_version,
+                Some(format!("Previous version: {}", existing.version)),
+            );
+            self.registry.save(&self.paths.registry_file)?;
+
+            Ok(record)
+        })();
+
+        match update_res {
+            Ok(rec) => Ok(rec),
+            Err(e) => {
+                if existing.install_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&existing.install_dir);
+                }
+                if had_existing_dir && backup_dir.exists() {
+                    let _ = std::fs::rename(&backup_dir, &existing.install_dir);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn rollback(&mut self, app_name: &str) -> Result<AppRecord> {
