@@ -73,9 +73,25 @@ impl Registry {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("registry.json");
+        let tmp_path = path.with_file_name(format!(".{}.tmp.{}", file_name, std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
+
+    pub const MAX_HISTORY_ENTRIES: usize = 500;
 
     pub fn record_history(
         &mut self,
@@ -91,6 +107,10 @@ impl Registry {
             version: version.into(),
             details,
         });
+        if self.history.len() > Self::MAX_HISTORY_ENTRIES {
+            let excess = self.history.len() - Self::MAX_HISTORY_ENTRIES;
+            self.history.drain(0..excess);
+        }
     }
 
     pub fn total_backup_size(&self) -> u64 {

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Tarbin
+Comment=Universal .tar.gz, .tar.xz, .tar.zst, .tar.bz2, and .zip app installer for Linux
+Exec=/usr/bin/tarbin-gui
+Icon=tarbin
+Categories=Utility;System;
+Terminal=false
+StartupWMClass=tarbin

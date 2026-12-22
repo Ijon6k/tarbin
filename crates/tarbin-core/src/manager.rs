@@ -18,6 +18,7 @@ pub struct InstallOptions {
     pub cli_only: bool,
     pub sha256: Option<String>,
     pub custom_icon: Option<PathBuf>,
+    pub icon_rel_path: Option<PathBuf>,
     pub category: Option<String>,
     pub launch_args: Vec<String>,
     pub env_vars: BTreeMap<String, String>,
@@ -34,6 +35,7 @@ impl InstallOptions {
             cli_only: false,
             sha256: None,
             custom_icon: None,
+            icon_rel_path: None,
             category: None,
             launch_args: Vec::new(),
             env_vars: BTreeMap::new(),
@@ -111,6 +113,7 @@ impl TarbinManager {
 
     pub fn install(&mut self, opts: InstallOptions) -> Result<AppRecord> {
         let app_name = derive_app_name(&opts.archive_path, opts.name.as_deref());
+        validate_app_name(&app_name)?;
         let command_name = opts
             .command_name
             .as_deref()
@@ -135,15 +138,20 @@ impl TarbinManager {
             rank_detection(&mut detection, &command_name);
             let binary_rel_path = select_binary(&detection, opts.binary_rel_path.as_ref())?;
             let exec_abs_path = install_dir.join(&binary_rel_path);
+            ensure_executable(&exec_abs_path);
 
             let symlink_path = create_symlink(&exec_abs_path, &self.paths.bin_dir, &command_name)?;
 
-            let icon_path = opts.custom_icon.clone().or_else(|| {
-                detection
-                    .icons
-                    .first()
-                    .map(|rel| install_dir.join(rel))
-            });
+            let icon_path = opts
+                .custom_icon
+                .clone()
+                .or_else(|| opts.icon_rel_path.as_ref().map(|rel| resolve_archive_icon(&install_dir, rel)))
+                .or_else(|| {
+                    detection
+                        .icons
+                        .first()
+                        .map(|rel| install_dir.join(rel))
+                });
 
             let bundled = detection.desktop_meta.as_ref();
             let category = opts
@@ -257,6 +265,7 @@ impl TarbinManager {
                 opts.binary_rel_path.as_ref().or(Some(&existing.binary_rel_path)),
             )?;
             let exec_abs_path = existing.install_dir.join(&binary_rel_path);
+            ensure_executable(&exec_abs_path);
 
             let cmd_name = if existing.command_name.is_empty() {
                 sanitize_command_name(app_name)
@@ -573,6 +582,46 @@ impl TarbinManager {
         );
         self.registry.save(&self.paths.registry_file)?;
         Ok(())
+    }
+}
+
+fn resolve_archive_icon(install_dir: &Path, rel: &Path) -> PathBuf {
+    let direct = install_dir.join(rel);
+    if direct.exists() {
+        return direct;
+    }
+    // Archive entry path may still carry the stripped single root prefix
+    let mut comps = rel.components();
+    comps.next();
+    let stripped = install_dir.join(comps.as_path());
+    if stripped.exists() {
+        stripped
+    } else {
+        direct
+    }
+}
+
+fn validate_app_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(TarbinError::InvalidAppName(name.to_string()));
+    }
+    Ok(())
+}
+
+fn ensure_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o755));
+        }
     }
 }
 

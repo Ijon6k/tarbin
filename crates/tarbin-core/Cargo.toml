@@ -12,6 +12,7 @@ thiserror.workspace = true
 flate2.workspace = true
 xz2.workspace = true
 zstd.workspace = true
+bzip2.workspace = true
 zip.workspace = true
 tar.workspace = true
 sha2.workspace = true

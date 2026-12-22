@@ -6,9 +6,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tar::Builder;
 use tarbin_core::{
-    collect_binary_candidates_from_preview, detect_filename_arch_mismatch, has_source_build_files,
-    preview_archive, rank_detection, scan_directory, AppSettingsUpdate, ArchiveFormat,
-    InstallOptions, TarbinManager, TarbinPaths,
+    collect_binary_candidates_from_preview, collect_icon_candidates_from_preview, compare_semver,
+    detect_arch_mismatch, detect_filename_arch_mismatch, detect_format_from_magic, extract_archive,
+    has_source_build_files, preview_archive, rank_detection, scan_directory,
+    select_best_icon_from_preview, AppSettingsUpdate, ArchiveFormat, HistoryAction,
+    InstallOptions, Registry, TarbinManager, TarbinPaths,
 };
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -338,6 +340,256 @@ fn test_flat_archive_without_root_dir_and_failed_install_cleanup() {
     ok_opts.name = Some("ScriptTool".to_string());
     let rec = mgr.install(ok_opts).unwrap();
     assert_eq!(rec.binary_rel_path, PathBuf::from("scripttool"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn fake_elf_aarch64() -> Vec<u8> {
+    let mut bytes = vec![0u8; 64];
+    bytes[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    bytes[4] = 2;
+    bytes[5] = 1;
+    bytes[18..20].copy_from_slice(&0xB7u16.to_le_bytes()); // aarch64
+    bytes
+}
+
+#[test]
+fn test_single_file_flat_tar_not_dropped() {
+    let root = temp_test_dir("single_file");
+    let archive_path = root.join("rg.tar.gz");
+    {
+        let file = File::create(&archive_path).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(enc);
+        let elf = fake_elf_x86_64();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(elf.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder.append_data(&mut header, "rg", elf.as_slice()).unwrap();
+        builder.finish().unwrap();
+    }
+
+    let preview = preview_archive(&archive_path).unwrap();
+    assert!(preview.root_prefix.is_none());
+    let dest = root.join("extracted");
+    extract_archive(&archive_path, &dest, true).unwrap();
+    assert!(dest.join("rg").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_symlink_escape_rejected_and_safe_zip_symlink_preserved() {
+    let root = temp_test_dir("symlinks");
+
+    // Tar with escaping symlink
+    let bad_tar = root.join("evil.tar.gz");
+    {
+        let file = File::create(&bad_tar).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(enc);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_cksum();
+        builder.append_link(&mut header, "app/escape", "../../etc/passwd").unwrap();
+        builder.finish().unwrap();
+    }
+    let err = extract_archive(&bad_tar, &root.join("out_bad"), true);
+    assert!(err.is_err());
+
+    // ZIP with safe relative symlink
+    let good_zip = root.join("safelink.zip");
+    {
+        let file = File::create(&good_zip).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let elf = fake_elf_x86_64();
+        zip.start_file("pkg/bin/app-1.0", SimpleFileOptions::default().unix_permissions(0o755))
+            .unwrap();
+        zip.write_all(&elf).unwrap();
+        zip.add_symlink("pkg/bin/app", "app-1.0", SimpleFileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+    }
+    let dest = root.join("out_zip");
+    extract_archive(&good_zip, &dest, true).unwrap();
+    let link_meta = std::fs::symlink_metadata(dest.join("bin/app")).unwrap();
+    assert!(link_meta.file_type().is_symlink());
+    assert_eq!(std::fs::read_link(dest.join("bin/app")).unwrap(), PathBuf::from("app-1.0"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_shared_lib_filtered_and_symlinked_bin_detected() {
+    let root = temp_test_dir("so_and_link");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    let elf = fake_elf_x86_64();
+    std::fs::write(root.join("libfoo.so"), &elf).unwrap();
+    std::fs::write(root.join("libbar.so.1"), &elf).unwrap();
+    std::fs::write(root.join("bin/mytool-2.0"), &elf).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        for f in ["libfoo.so", "libbar.so.1", "bin/mytool-2.0"] {
+            std::fs::set_permissions(root.join(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink("mytool-2.0", root.join("bin/mytool")).unwrap();
+    }
+
+    let mut det = scan_directory(&root).unwrap();
+    rank_detection(&mut det, "mytool");
+    assert!(!det.executables.iter().any(|p| p.to_string_lossy().contains(".so")));
+    assert_eq!(det.executables.first().unwrap(), &PathBuf::from("bin/mytool"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_arch_mismatch_prefers_elf_header_and_icon_helper() {
+    let root = temp_test_dir("arch_elf");
+    let archive_path = root.join("neutral-app.tar.gz");
+    {
+        let file = File::create(&archive_path).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(enc);
+        let elf = fake_elf_aarch64();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(elf.len() as u64);
+        h.set_mode(0o755);
+        h.set_cksum();
+        builder.append_data(&mut h, "neutral/neutral", elf.as_slice()).unwrap();
+
+        let icon = b"<svg></svg>";
+        let mut hi = tar::Header::new_gnu();
+        hi.set_size(icon.len() as u64);
+        hi.set_mode(0o644);
+        hi.set_cksum();
+        builder.append_data(&mut hi, "neutral/neutral.svg", icon.as_slice()).unwrap();
+        builder.finish().unwrap();
+    }
+    let preview = preview_archive(&archive_path).unwrap();
+    if std::env::consts::ARCH == "x86_64" {
+        let mismatch = detect_arch_mismatch(&preview, "neutral", "neutral-app.tar.gz");
+        assert_eq!(mismatch, Some(("aarch64".to_string(), "x86_64".to_string())));
+    }
+    let best_icon = select_best_icon_from_preview(&preview, "neutral");
+    assert_eq!(best_icon, Some(PathBuf::from("neutral/neutral.svg")));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_missing_exec_bit_fallback_and_desktop_ranking() {
+    let root = temp_test_dir("no_exec_bit");
+    let app_dir = root.join("coolapp");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(app_dir.join("coolapp"), fake_elf_x86_64()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(app_dir.join("coolapp"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    std::fs::write(
+        app_dir.join("url-handler.desktop"),
+        "[Desktop Entry]\nComment=Wrong handler\nStartupWMClass=wrong\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app_dir.join("coolapp.desktop"),
+        "[Desktop Entry]\nComment=Real app\nStartupWMClass=coolapp\nCategories=Development;\n",
+    )
+    .unwrap();
+
+    let det = scan_directory(&app_dir).unwrap();
+    assert!(det.executables.contains(&PathBuf::from("coolapp")));
+    assert_eq!(det.desktop_meta.unwrap().comment.as_deref(), Some("Real app"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_magic_byte_detection_registry_cap_and_semver() {
+    let root = temp_test_dir("magic_and_reg");
+    let no_ext = root.join("mystery-download");
+    {
+        let file = File::create(&no_ext).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(enc);
+        let elf = fake_elf_x86_64();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(elf.len() as u64);
+        h.set_mode(0o755);
+        h.set_cksum();
+        builder.append_data(&mut h, "tool", elf.as_slice()).unwrap();
+        builder.finish().unwrap();
+    }
+    assert_eq!(detect_format_from_magic(&no_ext), Some(ArchiveFormat::TarGz));
+
+    // App name validation rejects path traversal
+    let paths = TarbinPaths {
+        data_dir: root.join("data"),
+        apps_dir: root.join("data/apps"),
+        backups_dir: root.join("data/backups"),
+        registry_file: root.join("data/registry.json"),
+        bin_dir: root.join("bin"),
+        applications_dir: root.join("applications"),
+    };
+    let mut mgr = TarbinManager::with_paths(paths.clone()).unwrap();
+    let mut bad = InstallOptions::new(&no_ext);
+    bad.name = Some("../evil".to_string());
+    assert!(mgr.install(bad).is_err());
+
+    // Registry history cap & atomic save
+    let mut reg = Registry::default();
+    for i in 0..550 {
+        reg.record_history(HistoryAction::Install, format!("app{}", i), "1.0.0", None);
+    }
+    assert_eq!(reg.history.len(), Registry::MAX_HISTORY_ENTRIES);
+    reg.save(&paths.registry_file).unwrap();
+    let loaded = Registry::load(&paths.registry_file).unwrap();
+    assert_eq!(loaded.history.len(), Registry::MAX_HISTORY_ENTRIES);
+
+    // SemVer compare
+    assert_eq!(compare_semver("0.1.1", "v0.2.0"), Some(std::cmp::Ordering::Greater));
+    assert_eq!(compare_semver("0.2.0", "0.2.0"), Some(std::cmp::Ordering::Equal));
+    assert_eq!(compare_semver("0.3.0", "0.2.0"), Some(std::cmp::Ordering::Less));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_firefox_style_icon_ranking_and_candidates() {
+    let root = temp_test_dir("firefox_icons");
+    let archive_path = root.join("firefox-latest-linux-x86_64.tar.gz");
+    {
+        let file = File::create(&archive_path).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut builder = Builder::new(enc);
+        let mut add = |p: &str, data: &[u8], mode: u32| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(mode);
+            h.set_cksum();
+            builder.append_data(&mut h, p, data).unwrap();
+        };
+        add("firefox/firefox", &fake_elf_x86_64(), 0o755);
+        add("firefox/icons/updater.png", b"UPD", 0o644);
+        add("firefox/browser/chrome/icons/default/default16.png", b"16", 0o644);
+        add("firefox/browser/chrome/icons/default/default128.png", b"128", 0o644);
+        builder.finish().unwrap();
+    }
+
+    let preview = preview_archive(&archive_path).unwrap();
+    let icons = collect_icon_candidates_from_preview(&preview, "firefox");
+    assert_eq!(
+        icons.first().unwrap(),
+        &PathBuf::from("firefox/browser/chrome/icons/default/default128.png")
+    );
+    // updater.png is still selectable (ranked lower, not hidden)
+    assert!(icons.contains(&PathBuf::from("firefox/icons/updater.png")));
 
     let _ = std::fs::remove_dir_all(&root);
 }

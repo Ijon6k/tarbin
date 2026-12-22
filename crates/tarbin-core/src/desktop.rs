@@ -16,6 +16,14 @@ pub struct DesktopEntryConfig {
     pub terminal: bool,
 }
 
+fn sanitize_desktop_value(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\0' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn quote_desktop_arg(s: &str) -> String {
     if s.contains(' ') || s.contains('\t') {
         format!("\"{}\"", s.replace('"', "\\\""))
@@ -54,20 +62,26 @@ pub fn generate_desktop_file(
     std::fs::create_dir_all(applications_dir)?;
     let file_path = applications_dir.join(format!("tarbin-{}.desktop", app_id));
 
+    let name = sanitize_desktop_value(&config.name);
+    let category = sanitize_desktop_value(&config.category);
     let exec_line = format_exec_line(config);
     let icon_line = config
         .icon_path
         .as_ref()
-        .map(|p| p.display().to_string())
+        .map(|p| sanitize_desktop_value(&p.display().to_string()))
         .unwrap_or_else(|| "application-x-executable".to_string());
     let comment = config
         .comment
         .as_deref()
-        .unwrap_or("Installed via Tarbin");
+        .map(sanitize_desktop_value)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Installed via Tarbin".to_string());
 
     let wm_class_line = config
         .startup_wm_class
         .as_deref()
+        .map(sanitize_desktop_value)
+        .filter(|s| !s.is_empty())
         .map(|wm| format!("StartupWMClass={}\n", wm))
         .unwrap_or_default();
 
@@ -81,11 +95,11 @@ pub fn generate_desktop_file(
          Categories={category};\n\
          Terminal={terminal}\n\
          {wm_class}",
-        name = config.name,
+        name = name,
         comment = comment,
         exec = exec_line,
         icon = icon_line,
-        category = config.category,
+        category = category,
         terminal = if config.terminal { "true" } else { "false" },
         wm_class = wm_class_line,
     );

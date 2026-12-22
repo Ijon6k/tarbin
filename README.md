@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Universal <code>.tar.gz</code>, <code>.tar.xz</code>, <code>.tar.zst</code>, and <code>.zip</code> app installer &amp; manager for Linux user-space.
+  Universal <code>.tar.gz</code>, <code>.tar.xz</code>, <code>.tar.zst</code>, <code>.tar.bz2</code>, <code>.tar</code>, and <code>.zip</code> app installer &amp; manager for Linux user-space.
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 
 ---
 
-**Tarbin** extracts pre-compiled `.tar.gz`, `.tgz`, `.tar.xz`, `.tar.zst`, and `.zip` archives into `~/.local/share/tarbin/`, generates Freedesktop `.desktop` entries and `~/.local/bin/` symlinks without `sudo`, and tracks installed packages for clean updates, rollbacks, and removal.
+**Tarbin** extracts pre-compiled `.tar.gz`, `.tgz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.tar`, and `.zip` archives into `~/.local/share/tarbin/`, generates Freedesktop `.desktop` entries and `~/.local/bin/` symlinks without `sudo`, and tracks installed packages for clean updates, rollbacks, and removal.
 
 Built in Rust with a GPU-accelerated desktop UI (**GPUI** + **Archivo** + **Phosphor Icons**) and a companion CLI (`tarbin`).
 
@@ -24,7 +24,7 @@ Built in Rust with a GPU-accelerated desktop UI (**GPUI** + **Archivo** + **Phos
 
 | Install | Archive Preview & Binary Detection |
 | :---: | :---: |
-| ![Install](assets/screenshots/install.png) | ![Install Preview](assets/screenshots/install-preview.png) |
+| ![Install](assets/screenshots/install.png) | ![Install Preview](assets/screenshots/install-preview.jpg) |
 
 | Installed | Settings |
 | :---: | :---: |
@@ -35,10 +35,10 @@ Built in Rust with a GPU-accelerated desktop UI (**GPUI** + **Archivo** + **Phos
 ## Features
 
 - **User-space installation:** Installs everything under `~/.local/share/tarbin/` without root privileges. Works across Ubuntu, Debian, Fedora, Arch, openSUSE, and immutable distributions.
-- **Broad archive support:** Supports `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`, and `.zip` with path traversal protection and root-folder stripping.
-- **Smart detection & live preview:** Previews archive size and app icon before extracting, ranks ELF executables (filtering internal helpers like `bun`, `chrome-sandbox`, `rg`), warns on CPU architecture mismatches (`aarch64` vs `x86_64`) and source code archives (`Cargo.toml`, `Makefile`, `CMakeLists.txt`).
+- **Broad archive support:** Supports `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`, `.tar.bz2`, `.tbz2`, `.tar`, and `.zip` with magic-byte detection fallback, single-pass extraction, symlink escape protection, archive safety limits, and smart root-folder stripping (including single-file flat archives).
+- **Smart detection & live preview:** Previews archive size, **Detected Binaries**, and **Detected Icons** before extracting, ranks ELF executables and high-resolution app icons (lowering the rank of helpers like `updater.png`, `chrome-sandbox`, `bun`, `.so` libraries without hiding them), checks CPU architecture mismatches from actual ELF headers (`e_machine`), and warns on source code archives (`Cargo.toml`, `Makefile`, `CMakeLists.txt`).
 - **Desktop integration (`StartupWMClass`):** Automatically parses bundled `.desktop` metadata (`StartupWMClass`, `Comment`, `Categories`) so icons match properly in GNOME/KDE docks, or creates `~/.local/bin/` symlinks only when **CLI Only** is enabled.
-- **Update, 1-version rollback & settings editor:** Drag-and-drop a newer archive directly onto an installed app card to update in place while keeping shortcuts intact. Edit launch arguments, environment variables, category, or custom icon anytime, open the install folder, or restore/delete the previous backup.
+- **Update, 1-version rollback, confirmation & settings editor:** Drag-and-drop a newer archive directly onto an installed app card to update in place while keeping shortcuts intact. Browse for a custom icon, edit launch arguments/environment variables/category, confirm before uninstalling, check for Tarbin updates directly in **Settings** (`tarbin check-update`), and open the install folder or restore/delete the previous backup.
 - **Companion CLI (`tarbin`):** Shares `tarbin-core` with the GUI, supports installing/updating directly from `http(s)://` URLs, and includes `--json` output for scripts and AI agents.
 - **Portable registry:** Export and import `registry.json` when migrating between machines or distros.
 
@@ -60,7 +60,15 @@ Make sure `~/.local/bin` is in your `PATH`:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### Manual Install
+### Distro Packages (`.deb`, `.rpm`, `.pkg.tar.zst`)
+
+Pre-built packages for both `x86_64` and `aarch64` are published on [Releases](https://github.com/Ijon6k/tarbin/releases):
+
+- **Debian / Ubuntu:** `sudo apt install ./tarbin_<version>_amd64.deb`
+- **Fedora / RHEL / openSUSE:** `sudo dnf install ./tarbin-<version>-1.x86_64.rpm`
+- **Arch / Manjaro / EndeavourOS:** `sudo pacman -U ./tarbin-<version>-1-x86_64.pkg.tar.zst`
+
+### Manual Install (`.tar.gz`)
 
 1. Download the latest archive for your architecture from [Releases](https://github.com/Ijon6k/tarbin/releases).
 2. Extract and move the binaries:
@@ -87,7 +95,7 @@ tarbin-gui
 - **Install:** Drop a `.tar.gz`, `.tar.xz`, `.tar.zst`, or `.zip` file (or click **Browse**), review the icon preview and detected binary, adjust app/command name or *Advanced* options (SHA256, custom icon, category, launch args, env vars), and click **Install**.
 - **Installed:** Filter installed apps, launch GUI/CLI apps, drop a new archive onto any card to update, or open `...` to **Open Folder**, **Edit Settings**, **Rollback**, **Delete Backup**, or **Uninstall**.
 - **History:** Inspect install/update/rollback logs and clear rollback backups to reclaim disk space.
-- **Settings:** Check `$PATH` status, copy storage locations, and export/import `registry.json`.
+- **Settings:** Check `$PATH` status, copy storage locations, export/import `registry.json`, and check for new Tarbin releases.
 
 ### CLI
 
@@ -99,6 +107,7 @@ tarbin list [--json]
 tarbin info <app> [--json]
 tarbin remove <app>
 tarbin clean-backups [--app <app>]
+tarbin check-update [--json]
 tarbin doctor
 ```
 
@@ -118,7 +127,7 @@ podman compose up --build
 docker compose up --build
 ```
 
-Release binaries are written to `./dist/`.
+Release binaries and distro packages (`.tar.gz`, `.deb`, `.rpm`, `.pkg.tar.zst` + `.sha256`) are written to `./dist/`.
 
 ---
 

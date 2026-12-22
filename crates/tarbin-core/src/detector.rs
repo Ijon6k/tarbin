@@ -7,6 +7,8 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+const MAX_SCAN_DEPTH: usize = 16;
+
 const SOURCE_FILES: &[&str] = &[
     "Cargo.toml",
     "Makefile",
@@ -78,26 +80,69 @@ pub fn host_arch() -> &'static str {
     std::env::consts::ARCH
 }
 
-pub fn detect_filename_arch_mismatch(filename: &str) -> Option<(String, String)> {
+fn is_shared_library(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    name.ends_with(".so") || name.contains(".so.")
+}
+
+fn filename_arch_token(filename: &str) -> Option<&'static str> {
     let lower = filename.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for (idx, token) in tokens.iter().enumerate() {
+        match *token {
+            "arm64" | "aarch64" => return Some("aarch64"),
+            "amd64" | "x64" => return Some("x86_64"),
+            "x86" if tokens.get(idx + 1) == Some(&"64") => return Some("x86_64"),
+            "riscv64" => return Some("riscv64"),
+            _ => {}
+        }
+    }
+    if lower.contains("x86_64") {
+        return Some("x86_64");
+    }
+    None
+}
+
+pub fn detect_filename_arch_mismatch(filename: &str) -> Option<(String, String)> {
     let host = host_arch();
-
-    let archive_arch = if lower.contains("arm64") || lower.contains("aarch64") {
-        Some("aarch64")
-    } else if lower.contains("x86_64") || lower.contains("amd64") || lower.contains("x64") {
-        Some("x86_64")
-    } else if lower.contains("riscv64") {
-        Some("riscv64")
-    } else {
-        None
-    };
-
-    if let Some(arch) = archive_arch {
+    if let Some(arch) = filename_arch_token(filename) {
         if arch != host {
             return Some((arch.to_string(), host.to_string()));
         }
     }
     None
+}
+
+/// Prefer the actual ELF `e_machine` header from the top-ranked binary candidate;
+/// fall back to token-based filename detection if no ELF header is available.
+pub fn detect_arch_mismatch(preview: &ArchivePreview, app_hint: &str, filename: &str) -> Option<(String, String)> {
+    let host = host_arch();
+    let candidates = collect_binary_candidates_from_preview(preview, app_hint);
+    if let Some(top) = candidates.first() {
+        if let Some(entry) = preview.entries.iter().find(|e| {
+            strip_entry_rel(&e.path, preview.root_prefix.as_deref()).as_ref() == Some(top)
+        }) {
+            if entry.exec_kind == Some(ExecutableKind::Elf) {
+                if let Some(ref bin_arch) = entry.arch {
+                    if bin_arch != "unknown" && bin_arch != host {
+                        return Some((bin_arch.clone(), host.to_string()));
+                    }
+                    if bin_arch == host {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    detect_filename_arch_mismatch(filename)
 }
 
 fn inspect_file_executable(path: &Path) -> Option<(ExecutableKind, Option<String>)> {
@@ -120,18 +165,77 @@ fn is_icon_file(path: &Path) -> bool {
     }
 }
 
-fn walk_dir_recursive(root: &Path, current: &Path, result: &mut DetectionResult) -> Result<()> {
+fn score_desktop_file(rel: &Path, app_hint_lower: &str) -> i32 {
+    let mut score = 0i32;
+    let depth = rel.components().count();
+    let stem = rel
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let full = rel.to_string_lossy().to_lowercase();
+
+    if !app_hint_lower.is_empty() {
+        if stem == app_hint_lower {
+            score += 120;
+        } else if stem.contains(app_hint_lower) {
+            score += 60;
+        }
+    }
+    if depth == 1 {
+        score += 70;
+    } else if full.contains("share/applications") {
+        score += 55;
+    } else {
+        score -= (depth as i32) * 10;
+    }
+    if stem.contains("handler") || stem.contains("url") || stem.contains("mime") {
+        score -= 80;
+    }
+    score
+}
+
+fn walk_dir_recursive(
+    root: &Path,
+    canon_root: &Path,
+    current: &Path,
+    depth: usize,
+    result: &mut DetectionResult,
+    desktop_files: &mut Vec<PathBuf>,
+    elf_without_exec_bit: &mut Vec<(PathBuf, Option<String>)>,
+) -> Result<()> {
+    if depth > MAX_SCAN_DEPTH {
+        return Ok(());
+    }
+
     for entry_res in std::fs::read_dir(current)? {
         let entry = entry_res?;
         let path = entry.path();
         let file_type = entry.file_type()?;
 
         if file_type.is_symlink() {
+            // Allow symlinked executables inside root or bin/ if target stays inside root
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let in_bin_or_root =
+                rel.components().count() == 1 || (rel.components().count() == 2 && rel.starts_with("bin"));
+            if in_bin_or_root && !is_shared_library(&rel) {
+                if let Ok(resolved) = std::fs::canonicalize(&path) {
+                    if resolved.starts_with(canon_root) && resolved.is_file() && is_executable_permission(&resolved) {
+                        if let Some((kind, arch)) = inspect_file_executable(&resolved) {
+                            result.executables.push(rel.clone());
+                            result.executable_kinds.insert(rel.clone(), kind);
+                            if let Some(a) = arch {
+                                result.executable_arches.insert(rel.clone(), a);
+                            }
+                        }
+                    }
+                }
+            }
             continue;
         }
 
         if file_type.is_dir() {
-            walk_dir_recursive(root, &path, result)?;
+            walk_dir_recursive(root, canon_root, &path, depth + 1, result, desktop_files, elf_without_exec_bit)?;
             continue;
         }
 
@@ -152,24 +256,28 @@ fn walk_dir_recursive(root: &Path, current: &Path, result: &mut DetectionResult)
             result.source_indicators.push(file_name.to_string());
         }
 
-        if is_executable_permission(&path) {
-            if let Some((kind, arch)) = inspect_file_executable(&path) {
-                result.executables.push(rel.clone());
-                result.executable_kinds.insert(rel.clone(), kind);
-                if let Some(a) = arch {
-                    result.executable_arches.insert(rel.clone(), a);
+        if !is_shared_library(&rel) {
+            if is_executable_permission(&path) {
+                if let Some((kind, arch)) = inspect_file_executable(&path) {
+                    result.executables.push(rel.clone());
+                    result.executable_kinds.insert(rel.clone(), kind);
+                    if let Some(a) = arch {
+                        result.executable_arches.insert(rel.clone(), a);
+                    }
+                }
+            } else if rel.components().count() <= 3 {
+                if let Some((ExecutableKind::Elf, arch)) = inspect_file_executable(&path) {
+                    elf_without_exec_bit.push((rel.clone(), arch));
                 }
             }
         }
 
         if is_icon_file(&path) {
-            result.icons.push(rel);
+            result.icons.push(rel.clone());
         }
 
-        if result.desktop_meta.is_none()
-            && path.extension().and_then(|e| e.to_str()) == Some("desktop")
-        {
-            result.desktop_meta = parse_desktop_file(&path);
+        if path.extension().and_then(|e| e.to_str()) == Some("desktop") {
+            desktop_files.push(rel);
         }
     }
     Ok(())
@@ -227,6 +335,10 @@ fn score_executable(
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_lowercase();
+
+    if is_shared_library(rel) {
+        score -= 200;
+    }
 
     // Prefer native ELF binaries over wrapper scripts when both exist
     match kind {
@@ -301,10 +413,14 @@ fn score_icon(rel: &Path, app_name_lower: &str) -> i32 {
 
     if depth == 1 {
         score += 70;
-    } else if full_lower.contains("share/icons") || full_lower.contains("resources/linux") {
-        score += 55;
+    } else if full_lower.contains("chrome/icons/default")
+        || full_lower.contains("share/icons/hicolor")
+        || full_lower.contains("share/icons")
+        || full_lower.contains("resources/linux")
+    {
+        score += 75;
     } else {
-        score -= (depth as i32) * 15;
+        score -= (depth as i32) * 10;
     }
 
     if ext == "svg" {
@@ -312,6 +428,30 @@ fn score_icon(rel: &Path, app_name_lower: &str) -> i32 {
     }
     if stem.contains("icon") || stem.contains("logo") {
         score += 20;
+    }
+
+    // Prefer higher resolution icons when encoded in filename/path
+    if full_lower.contains("512") || full_lower.contains("256") || stem.ends_with("128") || full_lower.contains("128x128") {
+        score += 35;
+    } else if stem.ends_with("64") || full_lower.contains("64x64") {
+        score += 20;
+    } else if stem.ends_with("48") || full_lower.contains("48x48") {
+        score += 10;
+    } else if stem.ends_with("16") || full_lower.contains("16x16") {
+        score -= 20;
+    } else if stem.ends_with("32") || full_lower.contains("32x32") {
+        score -= 10;
+    }
+
+    // Lower rank for helper/status icons (still selectable by the user)
+    if stem.contains("updater")
+        || stem.contains("update")
+        || stem.contains("uninstall")
+        || stem.contains("crash")
+        || stem.contains("warning")
+        || stem.contains("error")
+    {
+        score -= 90;
     }
 
     for comp in rel.components() {
@@ -356,6 +496,36 @@ fn strip_entry_rel(path: &Path, root_prefix: Option<&str>) -> Option<PathBuf> {
     }
 }
 
+/// Return ranked icon candidates inside an `ArchivePreview` (original archive paths).
+pub fn collect_icon_candidates_from_preview(
+    preview: &ArchivePreview,
+    app_hint: &str,
+) -> Vec<PathBuf> {
+    let hint = normalize_hint(app_hint);
+    let mut cands: Vec<(i32, PathBuf)> = preview
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && !e.is_symlink)
+        .filter(|e| is_icon_file(&e.path))
+        .filter_map(|e| {
+            let rel = strip_entry_rel(&e.path, preview.root_prefix.as_deref())?;
+            let score = score_icon(&rel, &hint);
+            Some((score, e.path.clone()))
+        })
+        .collect();
+
+    cands.sort_by(|(sa, pa), (sb, pb)| sb.cmp(sa).then_with(|| pa.cmp(pb)));
+    cands.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Single source of truth for picking the best icon inside an `ArchivePreview`.
+/// Returns the **original archive entry path** (suitable for `extract_single_entry`).
+pub fn select_best_icon_from_preview(preview: &ArchivePreview, app_hint: &str) -> Option<PathBuf> {
+    collect_icon_candidates_from_preview(preview, app_hint)
+        .into_iter()
+        .next()
+}
+
 pub fn collect_binary_candidates_from_preview(
     preview: &ArchivePreview,
     app_hint: &str,
@@ -364,9 +534,12 @@ pub fn collect_binary_candidates_from_preview(
     let mut cands: Vec<(PathBuf, Option<ExecutableKind>, Option<String>)> = preview
         .entries
         .iter()
-        .filter(|e| e.is_executable && !e.is_dir && !e.is_symlink)
+        .filter(|e| (e.is_executable || e.exec_kind == Some(ExecutableKind::Elf)) && !e.is_dir && !e.is_symlink)
         .filter_map(|e| {
             let rel = strip_entry_rel(&e.path, preview.root_prefix.as_deref())?;
+            if is_shared_library(&rel) {
+                return None;
+            }
             let in_penalized_dir = rel.components().any(|c| {
                 let s = c.as_os_str().to_string_lossy().to_lowercase();
                 PENALIZED_DIRS.contains(&s.as_str())
@@ -388,7 +561,7 @@ pub fn collect_binary_candidates_from_preview(
 }
 
 pub fn has_source_build_files(preview: &ArchivePreview) -> bool {
-    preview.entries.iter().any(|e| {
+    let has_root_source = preview.entries.iter().any(|e| {
         if e.is_dir || e.is_symlink {
             return false;
         }
@@ -402,7 +575,12 @@ pub fn has_source_build_files(preview: &ArchivePreview) -> bool {
             .and_then(|n| n.to_str())
             .map(|n| SOURCE_FILES.contains(&n))
             .unwrap_or(false)
-    })
+    });
+    if !has_root_source {
+        return false;
+    }
+    let has_exec = !collect_binary_candidates_from_preview(preview, "").is_empty();
+    !has_exec
 }
 
 pub fn rank_detection(result: &mut DetectionResult, app_name: &str) {
@@ -435,8 +613,49 @@ pub fn rank_detection(result: &mut DetectionResult, app_name: &str) {
 
 pub fn scan_directory(dir: &Path) -> Result<DetectionResult> {
     let mut result = DetectionResult::default();
+    let mut desktop_files = Vec::new();
+    let mut elf_without_exec_bit = Vec::new();
+
     if dir.exists() {
-        walk_dir_recursive(dir, dir, &mut result)?;
+        let canon_root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        walk_dir_recursive(
+            dir,
+            &canon_root,
+            dir,
+            0,
+            &mut result,
+            &mut desktop_files,
+            &mut elf_without_exec_bit,
+        )?;
+    }
+
+    // Fallback: if archive lacked +x bits (e.g. Windows-created ZIP), use discovered ELF binaries
+    if result.executables.is_empty() && !elf_without_exec_bit.is_empty() {
+        for (rel, arch) in elf_without_exec_bit {
+            result.executables.push(rel.clone());
+            result.executable_kinds.insert(rel.clone(), ExecutableKind::Elf);
+            if let Some(a) = arch {
+                result.executable_arches.insert(rel, a);
+            }
+        }
+    }
+
+    // Rank bundled .desktop files deterministically
+    let hint = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(normalize_hint)
+        .unwrap_or_default();
+    desktop_files.sort_by(|a, b| {
+        let sa = score_desktop_file(a, &hint);
+        let sb = score_desktop_file(b, &hint);
+        sb.cmp(&sa).then_with(|| a.cmp(b))
+    });
+    for rel in desktop_files {
+        if let Some(meta) = parse_desktop_file(&dir.join(&rel)) {
+            result.desktop_meta = Some(meta);
+            break;
+        }
     }
 
     result.executables.sort();

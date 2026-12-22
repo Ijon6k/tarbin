@@ -8,9 +8,10 @@ use gpui::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tarbin_core::{
-    collect_binary_candidates_from_preview, detect_filename_arch_mismatch, extract_single_entry,
-    has_source_build_files, AppRecord, AppSettingsUpdate, AppType, ArchivePreview, HistoryAction,
-    InstallOptions, TarbinManager,
+    check_for_updates, collect_binary_candidates_from_preview,
+    collect_icon_candidates_from_preview, detect_arch_mismatch, extract_single_entry,
+    has_source_build_files, select_best_icon_from_preview, AppRecord, AppSettingsUpdate, AppType,
+    ArchivePreview, HistoryAction, InstallOptions, TarbinManager, UpdateInfo, REPO_URL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,8 @@ struct StagedArchive {
     filename: String,
     preview: ArchivePreview,
     binary_candidates: Vec<PathBuf>,
+    icon_candidates: Vec<PathBuf>,
+    selected_icon_idx: usize,
     has_source_warning: bool,
     arch_mismatch: Option<(String, String)>,
     preview_icon_path: Option<PathBuf>,
@@ -47,14 +50,26 @@ struct StagedArchive {
     updating_app: Option<String>,
 }
 
+impl Drop for StagedArchive {
+    fn drop(&mut self) {
+        if let Some(ref icon_path) = self.preview_icon_path {
+            let _ = std::fs::remove_file(icon_path);
+        }
+    }
+}
+
 pub struct TarbinApp {
     manager: TarbinManager,
     page: Page,
     staged: Option<StagedArchive>,
     is_scanning: bool,
     is_installing: bool,
+    is_checking_update: bool,
+    update_info: Option<UpdateInfo>,
+    update_error: Option<String>,
     status_message: Option<(String, bool)>, // (text, is_error)
     open_menu_app: Option<String>,
+    confirm_uninstall_app: Option<String>,
     editing_app: Option<String>,
     copied_label: Option<String>,
 
@@ -87,8 +102,12 @@ impl TarbinApp {
             staged: None,
             is_scanning: false,
             is_installing: false,
+            is_checking_update: false,
+            update_info: None,
+            update_error: None,
             status_message: None,
             open_menu_app: None,
+            confirm_uninstall_app: None,
             editing_app: None,
             copied_label: None,
             input_app_name: cx.new(|cx| TextInput::new(cx, "MyApp", false)),
@@ -127,15 +146,18 @@ impl TarbinApp {
             let app_name = updating_app.clone().unwrap_or(derived_name);
             let cmd_name = sanitize_cmd(&app_name);
             let has_source_warning = has_source_build_files(&preview);
-            let arch_mismatch = detect_filename_arch_mismatch(&filename);
+            let arch_mismatch = detect_arch_mismatch(&preview, &cmd_name, &filename);
             let preview_icon_path = extract_preview_icon(&path, &preview, &cmd_name);
             let mut binary_candidates = collect_binary_candidates_from_preview(&preview, &cmd_name);
             binary_candidates.truncate(6);
+            let mut icon_candidates = collect_icon_candidates_from_preview(&preview, &cmd_name);
+            icon_candidates.truncate(6);
             Ok::<_, String>((
                 path,
                 filename,
                 preview,
                 binary_candidates,
+                icon_candidates,
                 app_name,
                 cmd_name,
                 derived_ver,
@@ -156,6 +178,7 @@ impl TarbinApp {
                         filename,
                         preview,
                         binary_candidates,
+                        icon_candidates,
                         app_name,
                         cmd_name,
                         derived_ver,
@@ -178,6 +201,8 @@ impl TarbinApp {
                             filename,
                             preview,
                             binary_candidates,
+                            icon_candidates,
+                            selected_icon_idx: 0,
                             has_source_warning,
                             arch_mismatch,
                             preview_icon_path,
@@ -203,7 +228,7 @@ impl TarbinApp {
             rfd::FileDialog::new()
                 .add_filter(
                     "Archives",
-                    &["gz", "tgz", "xz", "txz", "zst", "tzst", "zip"],
+                    &["gz", "tgz", "xz", "txz", "zst", "tzst", "bz2", "tbz2", "tbz", "tar", "zip"],
                 )
                 .pick_file()
         });
@@ -214,6 +239,85 @@ impl TarbinApp {
                     this.stage_archive(path, updating_app, cx);
                 });
             }
+        })
+        .detach();
+    }
+
+    fn browse_icon_for_input(&mut self, target: Entity<TextInput>, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().spawn(async move {
+            rfd::FileDialog::new()
+                .add_filter("Icons", &["png", "svg"])
+                .pick_file()
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Some(path) = bg.await {
+                let path_str = path.display().to_string();
+                let _ = this.update(cx, |this, cx| {
+                    target.update(cx, |i, cx| i.set_value(&path_str, cx));
+                    // If editing staged archive, show the chosen custom icon live
+                    if this.editing_app.is_none() {
+                        if let Some(ref mut s) = this.staged {
+                            if let Some(old) = s.preview_icon_path.take() {
+                                let _ = std::fs::remove_file(old);
+                            }
+                            s.preview_icon_path = None;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn select_staged_icon(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(staged) = self.staged.as_mut() else {
+            return;
+        };
+        let Some(entry_path) = staged.icon_candidates.get(idx).cloned() else {
+            return;
+        };
+        staged.selected_icon_idx = idx;
+        let archive_path = staged.path.clone();
+        let cmd_hint = sanitize_cmd(self.input_cmd_name.read(cx).text());
+        self.input_custom_icon.update(cx, |i, cx| i.set_value("", cx));
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let bytes = extract_single_entry(&archive_path, &entry_path).ok()??;
+            let ext = entry_path
+                .extension()
+                .and_then(|x| x.to_str())
+                .unwrap_or("png");
+            let out_path = std::env::temp_dir().join(format!(
+                "tarbin-preview-{}-{}-{}.{}",
+                std::process::id(),
+                cmd_hint,
+                idx,
+                ext
+            ));
+            std::fs::write(&out_path, bytes).ok()?;
+            Some(out_path)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let new_path = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ref mut s) = this.staged {
+                    if s.selected_icon_idx == idx {
+                        if let Some(old) = s.preview_icon_path.take() {
+                            let _ = std::fs::remove_file(old);
+                        }
+                        s.preview_icon_path = new_path;
+                    } else if let Some(unused) = new_path {
+                        let _ = std::fs::remove_file(unused);
+                    }
+                } else if let Some(unused) = new_path {
+                    let _ = std::fs::remove_file(unused);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -251,6 +355,8 @@ impl TarbinApp {
         }
         if !custom_icon.is_empty() {
             opts.custom_icon = Some(PathBuf::from(custom_icon));
+        } else if let Some(icon_entry) = staged.icon_candidates.get(staged.selected_icon_idx) {
+            opts.icon_rel_path = Some(icon_entry.clone());
         }
         if !binary_raw.is_empty() {
             opts.binary_rel_path = Some(PathBuf::from(binary_raw));
@@ -367,16 +473,65 @@ impl TarbinApp {
             env_vars,
         };
 
-        match self.manager.update_app_settings(app_name, update) {
-            Ok(rec) => {
-                self.status_message = Some((format!("Updated settings for {}", rec.name), false));
-                self.editing_app = None;
-            }
-            Err(err) => {
-                self.status_message = Some((err.to_string(), true));
-            }
+        let paths = self.manager.paths().clone();
+        let target_name = app_name.to_string();
+        let bg = cx.background_executor().spawn(async move {
+            let mut mgr = TarbinManager::with_paths(paths).map_err(|e| e.to_string())?;
+            mgr.update_app_settings(&target_name, update)
+                .map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(fresh) = TarbinManager::new() {
+                    this.manager = fresh;
+                }
+                match res {
+                    Ok(rec) => {
+                        this.status_message =
+                            Some((format!("Updated settings for {}", rec.name), false));
+                        this.editing_app = None;
+                    }
+                    Err(err) => {
+                        this.status_message = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.is_checking_update {
+            return;
         }
+        self.is_checking_update = true;
+        self.update_error = None;
         cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            check_for_updates(env!("CARGO_PKG_VERSION"))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_checking_update = false;
+                match res {
+                    Ok(info) => {
+                        this.update_info = Some(info);
+                        this.update_error = None;
+                    }
+                    Err(err) => {
+                        this.update_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn launch_app(&mut self, app: &AppRecord, cx: &mut Context<Self>) {
@@ -447,10 +602,29 @@ impl TarbinApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(15.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(color(theme::TEXT_PRIMARY))
-                                    .child("Tarbin"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(color(theme::TEXT_PRIMARY))
+                                            .child("Tarbin"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(color(theme::BG_ELEVATED))
+                                            .border_1()
+                                            .border_color(color(theme::BORDER))
+                                            .text_size(px(10.0))
+                                            .font_family("monospace")
+                                            .text_color(color(theme::TEXT_MUTED))
+                                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                                    ),
                             ),
                     )
                     .child(
@@ -530,39 +704,82 @@ impl TarbinApp {
                                                 .child(c.to_string()),
                                         )
                                     })
+                                    .when(
+                                        page == Page::Settings
+                                            && self
+                                                .update_info
+                                                .as_ref()
+                                                .map(|u| u.has_update)
+                                                .unwrap_or(false),
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(color(theme::ACCENT)),
+                                            )
+                                        },
+                                    )
                             })),
                     ),
             )
             .child(
-                // Footer status
+                // Footer status + GitHub repo link
                 div()
                     .h(px(38.0))
-                    .px(px(14.0))
+                    .pl(px(14.0))
+                    .pr(px(8.0))
                     .border_t_1()
                     .border_color(color(theme::BORDER))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .justify_between()
                     .child(
                         div()
-                            .size(px(7.0))
-                            .rounded(px(4.0))
-                            .bg(if path_health.in_path {
-                                color(theme::ACCENT)
-                            } else {
-                                color(theme::AMBER)
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .size(px(7.0))
+                                    .rounded(px(4.0))
+                                    .bg(if path_health.in_path {
+                                        color(theme::ACCENT)
+                                    } else {
+                                        color(theme::AMBER)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_family("monospace")
+                                    .text_color(color(theme::TEXT_MUTED))
+                                    .child(if path_health.in_path {
+                                        "cli ready"
+                                    } else {
+                                        "$PATH missing"
+                                    }),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .font_family("monospace")
-                            .text_color(color(theme::TEXT_MUTED))
-                            .child(if path_health.in_path {
-                                "tarbin-cli ready"
-                            } else {
-                                "$PATH missing ~/.local/bin"
-                            }),
+                            .id("open-github-repo")
+                            .size(px(26.0))
+                            .rounded(theme::radius_sm())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(theme::BG_ELEVATED)))
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                open_url(REPO_URL);
+                            })
+                            .child(
+                                svg()
+                                    .path("icons/github-logo.svg")
+                                    .size(px(15.0))
+                                    .text_color(color(theme::TEXT_MUTED)),
+                            ),
                     ),
             )
     }
@@ -811,6 +1028,8 @@ impl TarbinApp {
         let is_updating = staged.updating_app.is_some();
         let arch_mismatch = staged.arch_mismatch.clone();
         let binary_candidates = staged.binary_candidates.clone();
+        let icon_candidates = staged.icon_candidates.clone();
+        let selected_icon_idx = staged.selected_icon_idx;
         let selected_bin_str = self.input_binary_path.read(cx).text().trim().to_string();
         let custom_icon_input = self.input_custom_icon.read(cx).text().trim().to_string();
         let active_icon_preview = if !custom_icon_input.is_empty() && Path::new(&custom_icon_input).exists() {
@@ -1039,6 +1258,62 @@ impl TarbinApp {
                                 ),
                         )
                     })
+                    // Detected icon picker when >1 candidate
+                    .when(icon_candidates.len() > 1, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(color(theme::TEXT_MUTED))
+                                        .child("Detected Icons (click to choose app icon)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .children(icon_candidates.iter().enumerate().map(|(idx, cand)| {
+                                            let label = cand
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("icon")
+                                                .to_string();
+                                            let is_selected = idx == selected_icon_idx;
+                                            div()
+                                                .id(SharedString::from(format!("icon-cand-{}", idx)))
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .bg(color(theme::BG_BASE))
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    color(theme::ACCENT)
+                                                } else {
+                                                    color(theme::BORDER)
+                                                })
+                                                .rounded(theme::radius_sm())
+                                                .text_size(px(12.0))
+                                                .font_family("monospace")
+                                                .text_color(if is_selected {
+                                                    color(theme::ACCENT)
+                                                } else {
+                                                    color(theme::TEXT_PRIMARY)
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.select_staged_icon(idx, cx);
+                                                    }),
+                                                )
+                                                .child(label)
+                                        })),
+                                ),
+                        )
+                    })
                     // Path summary box
                     .child(
                         div()
@@ -1170,7 +1445,39 @@ impl TarbinApp {
                                     div()
                                         .flex()
                                         .gap(px(12.0))
-                                        .child(labeled_field("Custom Icon", self.input_custom_icon.clone()))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .flex()
+                                                .items_end()
+                                                .gap(px(6.0))
+                                                .child(labeled_field("Custom Icon", self.input_custom_icon.clone()))
+                                                .child(
+                                                    div()
+                                                        .id("browse-install-icon")
+                                                        .h(px(34.0))
+                                                        .px(px(10.0))
+                                                        .bg(color(theme::BG_ELEVATED))
+                                                        .border_1()
+                                                        .border_color(color(theme::BORDER))
+                                                        .rounded(theme::radius_sm())
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(12.0))
+                                                        .text_color(color(theme::TEXT_PRIMARY))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(color(theme::BG_SURFACE)))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                let target = this.input_custom_icon.clone();
+                                                                this.browse_icon_for_input(target, cx);
+                                                            }),
+                                                        )
+                                                        .child("Browse"),
+                                                ),
+                                        )
                                         .child(
                                             div()
                                                 .flex_1()
@@ -1654,7 +1961,12 @@ impl TarbinApp {
                                                         cx.notify();
                                                     }),
                                                 )
-                                                .child(svg().path("icons/folder-open.svg").size(px(13.0)))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/folder-open.svg")
+                                                        .size(px(13.0))
+                                                        .text_color(color(theme::TEXT_MUTED)),
+                                                )
                                                 .child("Open Folder"),
                                         )
                                         .child(
@@ -1678,7 +1990,12 @@ impl TarbinApp {
                                                         this.open_edit_settings(&app_clone_edit, cx);
                                                     }),
                                                 )
-                                                .child(svg().path("icons/sliders-horizontal.svg").size(px(13.0)))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/sliders-horizontal.svg")
+                                                        .size(px(13.0))
+                                                        .text_color(color(theme::TEXT_MUTED)),
+                                                )
                                                 .child("Edit Settings"),
                                         )
                                         .when(has_backup, |m| {
@@ -1715,7 +2032,12 @@ impl TarbinApp {
                                                             cx.notify();
                                                         }),
                                                     )
-                                                    .child(svg().path("icons/arrow-counter-clockwise.svg").size(px(13.0)))
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/arrow-counter-clockwise.svg")
+                                                            .size(px(13.0))
+                                                            .text_color(color(theme::AMBER)),
+                                                    )
                                                     .child(format!("Rollback ({})", backup_ver)),
                                             )
                                             .child(
@@ -1741,42 +2063,114 @@ impl TarbinApp {
                                                     .child(format!("Delete Backup ({})", backup_size)),
                                             )
                                         })
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("uninst-{}", name_for_uninstall)))
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .bg(color(theme::BG_ELEVATED))
-                                                .border_1()
-                                                .border_color(color(theme::BORDER))
-                                                .rounded(theme::radius_sm())
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .text_size(px(12.0))
-                                                .text_color(color(theme::RED))
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        match this.manager.uninstall(&name_for_uninstall) {
-                                                            Ok(()) => {
-                                                                this.status_message = Some((
-                                                                    format!("Uninstalled {}", name_for_uninstall),
-                                                                    false,
-                                                                ));
-                                                            }
-                                                            Err(e) => {
-                                                                this.status_message = Some((e.to_string(), true));
-                                                            }
-                                                        }
-                                                        this.open_menu_app = None;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(svg().path("icons/trash.svg").size(px(13.0)))
-                                                .child("Uninstall"),
-                                        ),
+                                        .child({
+                                            let is_confirming = self.confirm_uninstall_app.as_deref()
+                                                == Some(name_for_uninstall.as_str());
+                                            if is_confirming {
+                                                let name_confirm = name_for_uninstall.clone();
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("cancel-uninst-{}", name_for_uninstall)))
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .bg(color(theme::BG_ELEVATED))
+                                                            .border_1()
+                                                            .border_color(color(theme::BORDER))
+                                                            .rounded(theme::radius_sm())
+                                                            .text_size(px(12.0))
+                                                            .text_color(color(theme::TEXT_MUTED))
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, _, cx| {
+                                                                    this.confirm_uninstall_app = None;
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child("Cancel"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("confirm-uninst-{}", name_confirm)))
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .bg(color(theme::RED))
+                                                            .rounded(theme::radius_sm())
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .text_size(px(12.0))
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(color(theme::TEXT_PRIMARY))
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    match this.manager.uninstall(&name_confirm) {
+                                                                        Ok(()) => {
+                                                                            this.status_message = Some((
+                                                                                format!("Uninstalled {}", name_confirm),
+                                                                                false,
+                                                                            ));
+                                                                        }
+                                                                        Err(e) => {
+                                                                            this.status_message = Some((e.to_string(), true));
+                                                                        }
+                                                                    }
+                                                                    this.confirm_uninstall_app = None;
+                                                                    this.open_menu_app = None;
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                svg()
+                                                                    .path("icons/trash.svg")
+                                                                    .size(px(13.0))
+                                                                    .text_color(color(theme::TEXT_PRIMARY)),
+                                                            )
+                                                            .child("Confirm Uninstall"),
+                                                    )
+                                            } else {
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("uninst-{}", name_for_uninstall)))
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .bg(color(theme::BG_ELEVATED))
+                                                            .border_1()
+                                                            .border_color(color(theme::BORDER))
+                                                            .rounded(theme::radius_sm())
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .text_size(px(12.0))
+                                                            .text_color(color(theme::RED))
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    this.confirm_uninstall_app =
+                                                                        Some(name_for_uninstall.clone());
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                svg()
+                                                                    .path("icons/trash.svg")
+                                                                    .size(px(13.0))
+                                                                    .text_color(color(theme::RED)),
+                                                            )
+                                                            .child("Uninstall"),
+                                                    )
+                                            }
+                                        }),
                                 )
                             })
                             .when(is_editing, |el| {
@@ -1793,7 +2187,39 @@ impl TarbinApp {
                                                 .flex()
                                                 .gap(px(10.0))
                                                 .child(labeled_field("Category", self.input_edit_category.clone()))
-                                                .child(labeled_field("Custom Icon", self.input_edit_icon.clone())),
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .flex()
+                                                        .items_end()
+                                                        .gap(px(6.0))
+                                                        .child(labeled_field("Custom Icon", self.input_edit_icon.clone()))
+                                                        .child(
+                                                            div()
+                                                                .id("browse-edit-icon")
+                                                                .h(px(34.0))
+                                                                .px(px(10.0))
+                                                                .bg(color(theme::BG_ELEVATED))
+                                                                .border_1()
+                                                                .border_color(color(theme::BORDER))
+                                                                .rounded(theme::radius_sm())
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(12.0))
+                                                                .text_color(color(theme::TEXT_PRIMARY))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.bg(color(theme::BG_SURFACE)))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        let target = this.input_edit_icon.clone();
+                                                                        this.browse_icon_for_input(target, cx);
+                                                                    }),
+                                                                )
+                                                                .child("Browse"),
+                                                        ),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -2265,7 +2691,12 @@ impl TarbinApp {
                                             .detach();
                                         }),
                                     )
-                                    .child(svg().path("icons/download-simple.svg").size(px(14.0)))
+                                    .child(
+                                        svg()
+                                            .path("icons/download-simple.svg")
+                                            .size(px(14.0))
+                                            .text_color(color(theme::TEXT_MUTED)),
+                                    )
                                     .child("Export registry.json"),
                             )
                             .child(
@@ -2312,8 +2743,119 @@ impl TarbinApp {
                                             .detach();
                                         }),
                                     )
-                                    .child(svg().path("icons/upload-simple.svg").size(px(14.0)))
+                                    .child(
+                                        svg()
+                                            .path("icons/upload-simple.svg")
+                                            .size(px(14.0))
+                                            .text_color(color(theme::TEXT_MUTED)),
+                                    )
                                     .child("Import registry.json"),
+                            ),
+                    ),
+            )
+            // Updates & About
+            .child(
+                div()
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(color(theme::BORDER))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(color(theme::TEXT_PRIMARY))
+                                    .child(concat!("Tarbin v", env!("CARGO_PKG_VERSION"))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_family("monospace")
+                                    .text_color(if self.update_error.is_some() {
+                                        color(theme::RED)
+                                    } else if self
+                                        .update_info
+                                        .as_ref()
+                                        .map(|u| u.has_update)
+                                        .unwrap_or(false)
+                                    {
+                                        color(theme::ACCENT)
+                                    } else {
+                                        color(theme::TEXT_MUTED)
+                                    })
+                                    .child(if self.is_checking_update {
+                                        "Checking GitHub Releases...".to_string()
+                                    } else if let Some(ref err) = self.update_error {
+                                        err.clone()
+                                    } else if let Some(ref info) = self.update_info {
+                                        if info.has_update {
+                                            format!("Update available: v{}", info.latest_version)
+                                        } else {
+                                            format!("Up to date (latest: v{})", info.latest_version)
+                                        }
+                                    } else {
+                                        REPO_URL.to_string()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when_some(
+                                self.update_info.as_ref().filter(|u| u.has_update).cloned(),
+                                |el, info| {
+                                    el.child(
+                                        div()
+                                            .id("open-release-page")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .bg(color(theme::ACCENT))
+                                            .rounded(theme::radius_sm())
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(color(theme::ACCENT_TEXT))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(color(theme::ACCENT_HOVER)))
+                                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                                open_url(&info.release_url);
+                                            })
+                                            .child("Open Release"),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .id("check-updates-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .bg(color(theme::BG_ELEVATED))
+                                    .border_1()
+                                    .border_color(color(theme::BORDER))
+                                    .rounded(theme::radius_sm())
+                                    .text_size(px(12.5))
+                                    .text_color(color(theme::TEXT_PRIMARY))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(theme::BG_SURFACE)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.trigger_update_check(cx);
+                                        }),
+                                    )
+                                    .child(if self.is_checking_update {
+                                        "Checking..."
+                                    } else {
+                                        "Check for Updates"
+                                    }),
                             ),
                     ),
             )
@@ -2483,23 +3025,76 @@ fn parse_name_and_version(filename: &str) -> (String, String) {
         .or_else(|| filename.strip_suffix(".txz"))
         .or_else(|| filename.strip_suffix(".tar.zst"))
         .or_else(|| filename.strip_suffix(".tzst"))
+        .or_else(|| filename.strip_suffix(".tar.bz2"))
+        .or_else(|| filename.strip_suffix(".tbz2"))
+        .or_else(|| filename.strip_suffix(".tbz"))
+        .or_else(|| filename.strip_suffix(".tar"))
         .or_else(|| filename.strip_suffix(".zip"))
         .unwrap_or(filename);
 
-    let parts: Vec<&str> = base.split('-').collect();
+    let parts: Vec<&str> = base.split(['-', '_']).collect();
+    let is_noise = |s: &str| {
+        matches!(
+            s.to_lowercase().as_str(),
+            "linux"
+                | "latest"
+                | "stable"
+                | "x86"
+                | "64"
+                | "x86_64"
+                | "amd64"
+                | "x64"
+                | "arm64"
+                | "aarch64"
+                | "unknown"
+                | "gnu"
+                | "musl"
+                | "release"
+                | "bin"
+        )
+    };
+
     if let Some(pos) = parts
         .iter()
-        .position(|p| p.chars().next().map(|c| c.is_ascii_digit() || c == 'v').unwrap_or(false))
+        .position(|p| {
+            let trimmed = p.trim_start_matches('v');
+            !trimmed.is_empty()
+                && trimmed.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+                && (p.contains('.') || p.starts_with('v'))
+        })
     {
-        let name = parts[..pos].join("-");
-        let ver = parts[pos]
-            .trim_start_matches('v')
-            .to_string();
+        let name = parts[..pos]
+            .iter()
+            .copied()
+            .filter(|s| !is_noise(s))
+            .collect::<Vec<_>>()
+            .join("-");
+        let ver = parts[pos].trim_start_matches('v').to_string();
         if !name.is_empty() {
             return (name, ver);
         }
     }
-    (base.to_string(), "1.0.0".to_string())
+
+    let cleaned: Vec<&str> = parts
+        .iter()
+        .copied()
+        .take_while(|s| !is_noise(s))
+        .collect();
+    let name = if cleaned.is_empty() {
+        base.to_string()
+    } else {
+        cleaned.join("-")
+    };
+    let ver = if base.to_lowercase().contains("latest") {
+        "latest".to_string()
+    } else {
+        "1.0.0".to_string()
+    };
+    (name, ver)
+}
+
+fn open_url(url: &str) {
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 fn extract_preview_icon(
@@ -2507,58 +3102,25 @@ fn extract_preview_icon(
     preview: &ArchivePreview,
     app_hint: &str,
 ) -> Option<PathBuf> {
-    let hint = app_hint.to_lowercase();
-    let best_entry = preview
-        .entries
-        .iter()
-        .filter(|e| !e.is_dir && !e.is_symlink)
-        .filter(|e| {
-            e.path
-                .extension()
-                .and_then(|x| x.to_str())
-                .map(|x| matches!(x.to_lowercase().as_str(), "png" | "svg"))
-                .unwrap_or(false)
-        })
-        .max_by_key(|e| {
-            let p = &e.path;
-            let mut score = 0i32;
-            let depth = p.components().count();
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_lowercase();
-            let full = p.to_string_lossy().to_lowercase();
+    // Skip extra decompression pass on very large archives to keep preview instant
+    const MAX_PREVIEW_SCAN_ENTRIES: usize = 100_000;
+    const MAX_PREVIEW_SCAN_BYTES: u64 = 1536 * 1024 * 1024;
+    if preview.file_count > MAX_PREVIEW_SCAN_ENTRIES || preview.total_size > MAX_PREVIEW_SCAN_BYTES {
+        return None;
+    }
 
-            if !hint.is_empty() && stem == hint {
-                score += 120;
-            } else if !hint.is_empty() && stem.contains(&hint) {
-                score += 60;
-            }
-            if depth <= 2 {
-                score += 70;
-            } else if full.contains("share/icons") || full.contains("resources/linux") {
-                score += 55;
-            } else {
-                score -= (depth as i32) * 15;
-            }
-            if full.contains("extensions/")
-                || full.contains("node_modules/")
-                || full.contains("sponsors/")
-                || full.contains("docs/")
-            {
-                score -= 120;
-            }
-            score
-        })?;
-
-    let bytes = extract_single_entry(archive_path, &best_entry.path).ok()??;
-    let ext = best_entry
-        .path
+    let best_path = select_best_icon_from_preview(preview, app_hint)?;
+    let bytes = extract_single_entry(archive_path, &best_path).ok()??;
+    let ext = best_path
         .extension()
         .and_then(|x| x.to_str())
         .unwrap_or("png");
-    let out_path = std::env::temp_dir().join(format!("tarbin-preview-{}.{}", hint, ext));
+    let out_path = std::env::temp_dir().join(format!(
+        "tarbin-preview-{}-{}.{}",
+        std::process::id(),
+        app_hint,
+        ext
+    ));
     std::fs::write(&out_path, bytes).ok()?;
     Some(out_path)
 }

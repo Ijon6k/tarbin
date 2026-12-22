@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use tarbin_core::{AppType, InstallOptions, TarbinManager};
+use tarbin_core::{check_for_updates, AppType, InstallOptions, TarbinManager};
 
 #[derive(Parser)]
 #[command(
@@ -119,6 +119,17 @@ enum Commands {
 
     /// Check $PATH health and storage directories
     Doctor,
+
+    /// Check GitHub Releases for a newer version of Tarbin
+    CheckUpdate,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn parse_env_vars(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -132,18 +143,31 @@ fn parse_env_vars(raw: &[String]) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
-fn resolve_archive_source(source: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
+fn resolve_archive_source(source: &str) -> Result<(PathBuf, Option<TempDirGuard>), String> {
     if source.starts_with("http://") || source.starts_with("https://") {
-        let filename = source
+        let raw_name = source
             .split('?')
+            .next()
+            .unwrap_or(source)
+            .split('#')
             .next()
             .unwrap_or(source)
             .rsplit('/')
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or("archive.tar.gz");
+        let filename: String = raw_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let filename = if filename.is_empty() || filename == "." || filename == ".." {
+            "archive.tar.gz".to_string()
+        } else {
+            filename
+        };
         let tmp_dir = std::env::temp_dir().join(format!("tarbin-dl-{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+        let guard = TempDirGuard(tmp_dir.clone());
         let dest = tmp_dir.join(filename);
 
         let status = std::process::Command::new("curl")
@@ -153,11 +177,10 @@ fn resolve_archive_source(source: &str) -> Result<(PathBuf, Option<PathBuf>), St
             .map_err(|e| format!("Failed to run curl to download archive: {}", e))?;
 
         if !status.success() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(format!("Download failed for URL: {}", source));
         }
 
-        Ok((dest, Some(tmp_dir)))
+        Ok((dest, Some(guard)))
     } else {
         Ok((PathBuf::from(source), None))
     }
@@ -194,7 +217,7 @@ fn run() -> Result<(), String> {
             env_vars,
         } => {
             let env_map = parse_env_vars(&env_vars)?;
-            let (archive_path, cleanup_dir) = resolve_archive_source(&archive)?;
+            let (archive_path, _cleanup_guard) = resolve_archive_source(&archive)?;
             let mut opts = InstallOptions::new(archive_path);
             opts.name = name;
             opts.command_name = cmd;
@@ -207,11 +230,7 @@ fn run() -> Result<(), String> {
             opts.launch_args = args;
             opts.env_vars = env_map;
 
-            let res = manager.install(opts).map_err(|e| e.to_string());
-            if let Some(dir) = cleanup_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            let record = res?;
+            let record = manager.install(opts).map_err(|e| e.to_string())?;
             if cli.json {
                 println!(
                     "{}",
@@ -245,7 +264,7 @@ fn run() -> Result<(), String> {
             env_vars,
         } => {
             let env_map = parse_env_vars(&env_vars)?;
-            let (archive_path, cleanup_dir) = resolve_archive_source(&archive)?;
+            let (archive_path, _cleanup_guard) = resolve_archive_source(&archive)?;
             let mut opts = InstallOptions::new(archive_path);
             opts.version = version;
             opts.binary_rel_path = binary;
@@ -255,11 +274,7 @@ fn run() -> Result<(), String> {
             opts.launch_args = args;
             opts.env_vars = env_map;
 
-            let res = manager.update(&app, opts).map_err(|e| e.to_string());
-            if let Some(dir) = cleanup_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            let record = res?;
+            let record = manager.update(&app, opts).map_err(|e| e.to_string())?;
             if cli.json {
                 println!(
                     "{}",
@@ -400,6 +415,23 @@ fn run() -> Result<(), String> {
                 println!("Backups dir:  {}", paths.backups_dir.display());
                 println!("Desktop dir:  {}", paths.applications_dir.display());
                 println!("Registry:     {}", paths.registry_file.display());
+            }
+        }
+        Commands::CheckUpdate => {
+            let info = check_for_updates(env!("CARGO_PKG_VERSION"))?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
+                );
+            } else if info.has_update {
+                println!(
+                    "Update available: v{} -> v{}",
+                    info.current_version, info.latest_version
+                );
+                println!("Release page: {}", info.release_url);
+            } else {
+                println!("Tarbin v{} is up to date.", info.current_version);
             }
         }
     }

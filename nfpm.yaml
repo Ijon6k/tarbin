@@ -1,0 +1,32 @@
+name: tarbin
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: Ijon6k <https://github.com/Ijon6k/tarbin>
+description: |
+  Universal .tar.gz, .tar.xz, .tar.zst, .tar.bz2, and .zip app installer and manager for Linux user-space.
+  Extracts pre-compiled archives into ~/.local/share/tarbin/, generates Freedesktop .desktop entries and
+  ~/.local/bin/ symlinks without sudo, and tracks installed packages for updates, rollbacks, and removal.
+vendor: Tarbin
+homepage: https://github.com/Ijon6k/tarbin
+license: MIT
+
+contents:
+  - src: dist/tarbin
+    dst: /usr/bin/tarbin
+    file_info:
+      mode: 0755
+  - src: dist/tarbin-gui
+    dst: /usr/bin/tarbin-gui
+    file_info:
+      mode: 0755
+  - src: assets/logo.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/tarbin.svg
+    file_info:
+      mode: 0644
+  - src: packaging/tarbin.desktop
+    dst: /usr/share/applications/tarbin.desktop
+    file_info:
+      mode: 0644

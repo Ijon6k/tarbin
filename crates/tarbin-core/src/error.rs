@@ -20,6 +20,21 @@ pub enum TarbinError {
     #[error("Unsupported archive format: {0}")]
     UnsupportedArchive(PathBuf),
 
+    #[error("Corrupt or unsupported archive: {0}")]
+    CorruptArchive(String),
+
+    #[error("Empty archive: no files found to extract")]
+    EmptyArchive,
+
+    #[error("Archive safety limit exceeded: {0}")]
+    ArchiveLimitExceeded(String),
+
+    #[error("Unsafe symlink target '{target}' from '{link}'")]
+    UnsafeSymlink { link: PathBuf, target: PathBuf },
+
+    #[error("Invalid application name: {0}")]
+    InvalidAppName(String),
+
     #[error("SHA256 checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
 

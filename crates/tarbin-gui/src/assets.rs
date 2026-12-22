@@ -40,6 +40,7 @@ impl TarbinAssets {
             "icons/folder-open.svg" => Some(include_bytes!("../assets/icons/folder-open.svg")),
             "icons/minus.svg" => Some(include_bytes!("../assets/icons/minus.svg")),
             "icons/square.svg" => Some(include_bytes!("../assets/icons/square.svg")),
+            "icons/github-logo.svg" => Some(include_bytes!("../assets/icons/github-logo.svg")),
             _ => None,
         }
     }
