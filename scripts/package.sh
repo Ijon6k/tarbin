@@ -55,12 +55,6 @@ else
   echo "warning: nfpm not found, skipping .deb/.rpm/.pkg.tar.zst packaging"
 fi
 
-(
-  cd "${OUT_DIR}"
-  for f in tarbin-*.tar.gz tarbin_*.deb tarbin-*.rpm tarbin-*.pkg.tar.zst; do
-    [ -f "$f" ] && sha256sum "$f" > "${f}.sha256"
-  done
-)
 
 echo "Packaged artifacts in ${OUT_DIR}:"
 ls -lh "${OUT_DIR}"

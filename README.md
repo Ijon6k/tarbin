@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Universal <code>.tar.gz</code>, <code>.tar.xz</code>, <code>.tar.zst</code>, <code>.tar.bz2</code>, <code>.tar</code>, and <code>.zip</code> app installer &amp; manager for Linux user-space.
+  A desktop app for installing and managing Linux applications from compressed archives.
 </p>
 
 <p align="center">
@@ -16,43 +16,40 @@
 
 ---
 
-**Tarbin** extracts pre-compiled `.tar.gz`, `.tgz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.tar`, and `.zip` archives into `~/.local/share/tarbin/`, generates Freedesktop `.desktop` entries and `~/.local/bin/` symlinks without `sudo`, and tracks installed packages for clean updates, rollbacks, and removal.
+Tarbin installs desktop and command-line applications from `.tar`, `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, and `.zip` archives. It keeps app files in `~/.local/share/tarbin/`, adds desktop launchers, and supports updates, rollback, and removal without requiring root access.
 
-Built in Rust with a GPU-accelerated desktop UI (**GPUI** + **Archivo** + **Phosphor Icons**) and a companion CLI (`tarbin`).
+Written in Rust with a GPUI desktop interface and a companion CLI.
 
 ## Preview
 
-| Install | Archive Preview & Binary Detection |
+| Install | Archive preview and binary detection |
 | :---: | :---: |
-| ![Install](assets/screenshots/install.png) | ![Install Preview](assets/screenshots/install-preview.jpg) |
+| ![Install](assets/screenshots/install.png) | ![Install preview](assets/screenshots/install-preview.jpg) |
 
-| Installed | Settings |
+| Installed apps | Settings |
 | :---: | :---: |
-| ![Installed](assets/screenshots/installed.png) | ![Settings](assets/screenshots/settings.png) |
+| ![Installed apps](assets/screenshots/installed.png) | ![Settings](assets/screenshots/settings.png) |
 
 ---
 
 ## Features
 
-- **User-space installation:** Installs everything under `~/.local/share/tarbin/` without root privileges. Works across Ubuntu, Debian, Fedora, Arch, openSUSE, and immutable distributions.
-- **Broad archive support:** Supports `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`, `.tar.bz2`, `.tbz2`, `.tar`, and `.zip` with magic-byte detection fallback, single-pass extraction, symlink escape protection, archive safety limits, and smart root-folder stripping (including single-file flat archives).
-- **Smart detection & live preview:** Previews archive size, **Detected Binaries**, and **Detected Icons** before extracting, ranks ELF executables and high-resolution app icons (lowering the rank of helpers like `updater.png`, `chrome-sandbox`, `bun`, `.so` libraries without hiding them), checks CPU architecture mismatches from actual ELF headers (`e_machine`), and warns on source code archives (`Cargo.toml`, `Makefile`, `CMakeLists.txt`).
-- **Desktop integration (`StartupWMClass`):** Automatically parses bundled `.desktop` metadata (`StartupWMClass`, `Comment`, `Categories`) so icons match properly in GNOME/KDE docks, or creates `~/.local/bin/` symlinks only when **CLI Only** is enabled.
-- **Update, 1-version rollback, confirmation & settings editor:** Drag-and-drop a newer archive directly onto an installed app card to update in place while keeping shortcuts intact. Browse for a custom icon, edit launch arguments/environment variables/category, confirm before uninstalling, check for Tarbin updates directly in **Settings** (`tarbin check-update`), and open the install folder or restore/delete the previous backup.
-- **Companion CLI (`tarbin`):** Shares `tarbin-core` with the GUI, supports installing/updating directly from `http(s)://` URLs, and includes `--json` output for scripts and AI agents.
-- **Portable registry:** Export and import `registry.json` when migrating between machines or distros.
-
----
+- **Install in your home directory:** Tarbin keeps managed applications under `~/.local/share/tarbin/` and creates desktop launchers without asking for root access.
+- **Work with common archive formats:** Open `.tar.gz`, `.tgz`, `.tar.xz`, `.txz`, `.tar.zst`, `.tzst`, `.tar.bz2`, `.tbz2`, `.tar`, and `.zip` archives.
+- **Check before installing:** Preview archive contents, detected programs, and icons. Tarbin also checks executable architecture and warns when an archive looks like source code.
+- **Update or roll back:** Replace an installed app from a newer archive and keep one previous version available to restore.
+- **Use the desktop app or CLI:** Install from the GUI or use `tarbin` in scripts, including installs from HTTP(S) URLs.
+- **Move your app list:** Export and import the local registry when changing machines or Linux distributions.
 
 ## Installation
 
-### Quick Install
+### Quick install
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Ijon6k/tarbin/main/install.sh | bash
 ```
 
-Downloads the latest release for your architecture (`x86_64` or `aarch64`), installs `tarbin` and `tarbin-gui` to `~/.local/bin/`, and sets up the icon and desktop entry. Re-run the same command anytime to update Tarbin.
+The installer downloads the latest build for `x86_64` or `aarch64`, verifies its SHA-256 digest against GitHub release metadata, checks the archive contents, and installs Tarbin to `~/.local/bin/`. It also adds the application icon and desktop entry. Run the command again to update Tarbin.
 
 Make sure `~/.local/bin` is in your `PATH`:
 
@@ -60,18 +57,19 @@ Make sure `~/.local/bin` is in your `PATH`:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-### Distro Packages (`.deb`, `.rpm`, `.pkg.tar.zst`)
+### Distro packages
 
-Pre-built packages for both `x86_64` and `aarch64` are published on [Releases](https://github.com/Ijon6k/tarbin/releases):
+Packages for `x86_64` and `aarch64` are available on [GitHub Releases](https://github.com/Ijon6k/tarbin/releases):
 
 - **Debian / Ubuntu:** `sudo apt install ./tarbin_<version>_amd64.deb`
 - **Fedora / RHEL / openSUSE:** `sudo dnf install ./tarbin-<version>-1.x86_64.rpm`
 - **Arch / Manjaro / EndeavourOS:** `sudo pacman -U ./tarbin-<version>-1-x86_64.pkg.tar.zst`
 
-### Manual Install (`.tar.gz`)
+These packages install Tarbin itself. Tarbin manages applications installed from supported archives in your home directory.
 
-1. Download the latest archive for your architecture from [Releases](https://github.com/Ijon6k/tarbin/releases).
-2. Extract and move the binaries:
+### Manual install
+
+Download the `.tar.gz` for your architecture from [Releases](https://github.com/Ijon6k/tarbin/releases), then extract the binaries:
 
 ```bash
 tar -xzf tarbin-linux-x86_64.tar.gz
@@ -80,26 +78,21 @@ mv tarbin tarbin-gui ~/.local/bin/
 chmod +x ~/.local/bin/tarbin ~/.local/bin/tarbin-gui
 ```
 
----
-
 ## Usage
 
 ### GUI
 
-Launch **Tarbin** from your application menu or terminal:
+Open Tarbin from your application menu or run:
 
 ```bash
 tarbin-gui
 ```
 
-- **Install:** Drop a `.tar.gz`, `.tar.xz`, `.tar.zst`, or `.zip` file (or click **Browse**), review the icon preview and detected binary, adjust app/command name or *Advanced* options (SHA256, custom icon, category, launch args, env vars), and click **Install**.
-- **Installed:** Filter installed apps, launch GUI/CLI apps, drop a new archive onto any card to update, or open `...` to **Open Folder**, **Edit Settings**, **Rollback**, **Delete Backup**, or **Uninstall**.
-- **History:** Inspect install/update/rollback logs and clear rollback backups to reclaim disk space.
-- **Settings:** Check `$PATH` status, copy storage locations, export/import `registry.json`, and check for new Tarbin releases.
+Drop a supported archive onto the install screen or choose it with **Browse**. Review detected binaries and icons, adjust launch settings if needed, then install. From the installed-app list, you can launch apps, update them, roll back, edit settings, open their folders, or remove them.
 
 ### CLI
 
-```bash
+```text
 tarbin install <archive-or-url> [--name App] [--cmd app] [--cli-only] [--sha256 <hex>]
 tarbin update <app> <new-archive-or-url>
 tarbin rollback <app>
@@ -111,45 +104,20 @@ tarbin check-update [--json]
 tarbin doctor
 ```
 
-Run `tarbin --help` or `tarbin <command> --help` for full options.
+Run `tarbin --help` for all commands and options.
 
----
+## Build from source
 
-## Building from Source
-
-Host Rust installation is not required. The included `compose.yml` works with both **Podman** and **Docker**:
+Build with the included container setup. Podman and Docker are both supported:
 
 ```bash
-# Podman
 podman compose up --build
-
-# Docker
+# or
 docker compose up --build
 ```
 
-Release binaries and distro packages (`.tar.gz`, `.deb`, `.rpm`, `.pkg.tar.zst` + `.sha256`) are written to `./dist/`.
-
----
-
-## Project Structure
-
-```text
-tarbin/
-├── assets/
-│   ├── logo.svg
-│   ├── logo-title.svg
-│   └── screenshots/
-├── crates/
-│   ├── tarbin-core/   # Archive extraction, ELF/icon/desktop detection, registry, symlinks
-│   ├── tarbin-cli/    # Companion CLI binary (tarbin)
-│   └── tarbin-gui/    # GPUI desktop application (tarbin-gui)
-├── .github/workflows/release.yml
-├── Dockerfile
-├── compose.yml
-├── install.sh
-└── LICENSE
-```
+Release binaries and distro packages are written to `./dist/`.
 
 ## License
 
-[MIT](LICENSE)
+Tarbin is distributed under the MIT License. See [LICENSE](LICENSE).
